@@ -550,6 +550,258 @@ def _collect_level_parents(protnodes, parent_level, child_level):
     return parents
 
 
+# ---------------------------------------------------------------------------
+# protein-level adjustments after the aggregation (Statistical Supplement 4.5, 4.6)
+# ---------------------------------------------------------------------------
+
+_N_LCA_CLASSES = 5  # lowest common ancestor below the protein: gene, seq, mod_seq, charge, ion_type
+
+
+def _leaf_weights(node, only_use_mainclust=True):
+    """Linear weight of every base ion in the node's aggregated z.
+
+    Mirrors aggregate_node_properties for the stouffer_decorrelation path: a parent z is
+    sum(child z) / sqrt(n * deff), so each eligible child carries a = 1/sqrt(n*deff). A single
+    survivor passes its z through (a = 1); median-on-collapse is approximated by an equal-weight
+    mean over all eligible children. Returns {base_node: weight}.
+    """
+    if node.type == "base":
+        return {node: 1.0}
+    childs = [x for x in node.children
+              if x.is_included and (not only_use_mainclust or x.cluster == 0)
+              and not aqcluster_utils.node_is_excluded_from_aggregation(x)]
+    childs = aqcluster_utils.get_selected_nodes_for_zvalcalc(childs, False, node) if childs else []
+    if not childs:
+        childs = [x for x in node.children if x.is_included]
+        if not childs:
+            return {}
+    n = len(childs)
+    if n == 1:
+        all_eligible = [x for x in node.children
+                        if x.is_included and (not only_use_mainclust or x.cluster == 0)]
+        if getattr(aqvariables, "MEDIAN_ON_COLLAPSE", False) and len(all_eligible) > 1:
+            childs, a = all_eligible, 1.0 / len(all_eligible)
+        else:
+            a = 1.0
+    else:
+        rho = getattr(node, "icc_correction", 0.0) or 0.0
+        a = 1.0 / np.sqrt(n * (1.0 + (n - 1) * rho))
+    out = {}
+    for child in childs:
+        for leaf, w in _leaf_weights(child, only_use_mainclust).items():
+            out[leaf] = out.get(leaf, 0.0) + a * w
+    return out
+
+
+def _protein_class_stats(protnode):
+    """Weights and residual correlations of one protein, per relationship class.
+
+    The correlation is averaged over ALL leaf pairs of the protein (pruned ones included), per
+    class = depth of the pair's lowest common ancestor (0: different peptides). Returns dict
+    with sumw2 = sum w^2, per-class sum of r and number of pairs, per-class survivor pair-weight
+    sums wsum (sum over i != j of w_i w_j) and the number of peptides carrying weight; or None.
+    """
+    weights = _leaf_weights(protnode)
+    leaves = [n for n in PreOrderIter(protnode)
+              if n.type == "base" and isinstance(getattr(n, "residuals", None), np.ndarray)]
+    if len(leaves) < 2:
+        return None
+    R = np.vstack([l.residuals for l in leaves])
+    R = np.where(np.isfinite(R), R, np.nan)
+    R = R - np.nanmean(R, axis=1, keepdims=True)
+    R = np.where(np.isfinite(R), R, 0.0)
+    norms = np.sqrt((R ** 2).sum(axis=1))
+    ok = norms > 0
+    if ok.sum() < 2:
+        return None
+    leaves = [l for l, k in zip(leaves, ok) if k]
+    Z = R[ok] / norms[ok, None]
+    C = Z @ Z.T
+    anc = np.asarray([[id(l.path[d]) if d < len(l.path) else id(l) for d in range(1, 5)]
+                      for l in leaves])
+    lca = np.zeros(C.shape, dtype=int)
+    same = np.ones(C.shape, dtype=bool)
+    for d in range(4):
+        same &= anc[:, d][:, None] == anc[:, d][None, :]
+        lca += same
+    iu = np.triu_indices(len(leaves), 1)
+    r_pairs, cls_pairs = C[iu], lca[iu]
+    w = np.array([weights.get(l, 0.0) for l in leaves])
+    ww = (w[:, None] * w[None, :])[iu]
+    n_pep = len({l.path[1].name for l, wl in zip(leaves, w) if wl > 0 and len(l.path) > 1})
+    return dict(sumw2=float(np.sum(w ** 2)),
+                sum_r=np.bincount(cls_pairs, weights=r_pairs, minlength=_N_LCA_CLASSES),
+                n_pairs=np.bincount(cls_pairs, minlength=_N_LCA_CLASSES),
+                wsum=2.0 * np.bincount(cls_pairs, weights=ww, minlength=_N_LCA_CLASSES),
+                n_pep=n_pep)
+
+
+def _two_group_fit(x, n_iter=200):
+    """1-D two-component Gaussian mixture by EM.
+
+    Returns dict(mu_low, sd_low, mu_high, sd_high, w_high, dBIC, p_high), dBIC = BIC(1 group) -
+    BIC(2 groups) (> 0 favours two groups), p_high the posterior probability of the upper group.
+    """
+    x = np.asarray(x, dtype=float)
+    n = x.size
+
+    def npdf(v, m, s):
+        return np.exp(-0.5 * ((v - m) / s) ** 2) / (s * np.sqrt(2 * np.pi))
+
+    sd1 = max(float(x.std()), 1e-6)
+    ll1 = float(np.sum(np.log(npdf(x, x.mean(), sd1) + 1e-300)))
+    mu = np.quantile(x, [0.25, 0.95])
+    sd = np.array([sd1, sd1])
+    w = np.array([0.8, 0.2])
+    for _ in range(n_iter):
+        d = np.vstack([w[k] * npdf(x, mu[k], sd[k]) for k in range(2)]) + 1e-300
+        resp = d / d.sum(axis=0)
+        nk = resp.sum(axis=1)
+        w = nk / n
+        mu = (resp @ x) / nk
+        sd = np.sqrt(np.maximum((resp * (x[None, :] - mu[:, None]) ** 2).sum(axis=1) / nk, 1e-8))
+    ll2 = float(np.sum(np.log(d.sum(axis=0))))
+    hi = int(np.argmax(mu))
+    lo = 1 - hi
+    dbic = (-2 * ll1 + 2 * np.log(n)) - (-2 * ll2 + 5 * np.log(n))
+    return dict(mu_low=float(mu[lo]), sd_low=float(sd[lo]), mu_high=float(mu[hi]),
+                sd_high=float(sd[hi]), w_high=float(w[hi]), dBIC=float(dbic), p_high=resp[hi])
+
+
+def _protein_prior_df(protnodes):
+    """(d, d0): residual df of the protein-level within-condition variance and its prior df.
+
+    s2_p = sum(res^2) / d from the gene node's within-condition residuals; d0 from the spread of
+    log s2_p across proteins (limma fitFDist moments); inf if the variances are no more spread
+    than chi2_d sampling noise.
+    """
+    from scipy.special import digamma, polygamma
+    s2, ds = [], []
+    for protnode in protnodes:
+        r = getattr(protnode, "residuals", None)
+        if r is None:
+            continue
+        r = np.asarray(r, dtype=float)
+        n_ok = int(np.isfinite(r).sum())
+        if n_ok < 3:
+            continue
+        v = float(np.nansum(r ** 2)) / (n_ok - 2)
+        if v > 0:
+            s2.append(v)
+            ds.append(n_ok - 2)
+    if len(s2) < 10:
+        return 0, np.inf
+    d = int(np.median(ds))
+    e = np.log(np.array(s2)) - digamma(d / 2.0) + np.log(d / 2.0)
+    evar = float(np.var(e, ddof=1) - polygamma(1, d / 2.0))
+    if evar <= 0:
+        return d, np.inf
+    y = 0.5 + 1.0 / evar  # trigamma inverse (Newton)
+    for _ in range(50):
+        tri = polygamma(1, y)
+        dif = tri * (1.0 - tri / evar) / polygamma(2, y)
+        y += dif
+        if abs(dif / y) < 1e-10:
+            break
+    return d, float(2.0 * y)
+
+
+def apply_protein_adjustments(protnodes):
+    """Set protnode.protein_vif and protnode.protein_tail (applied in aggregate_node_properties).
+
+    Few-peptide variance inflation (Supplement Eq. 15): proteins with <= RESIDUAL_FEWPEP_MAXPEP
+    surviving peptides get v = max(1, kappa * [sum w^2 + sum_{i!=j} w_i w_j rho_ij]) with
+    rho_ij = rho_0 (dataset mean, different peptides) or rho_pw (smallest within-peptide class
+    mean) and kappa = median(ion z^2) / median(chi2_1).
+    Optional mixture (Supplement 4.6): two-group fit on the per-protein cross-peptide
+    correlation c_p; if the groups are clearly separated, each protein's group correlation
+    rho~_p = P_p mu_high + (1 - P_p) mu_low replaces the dataset class means where larger, and
+    m_p = max(1, var(Z | rho~) / var(Z | dataset means)) multiplies the factor.
+    t reference (Supplement Eq. 16): at n_total <= RESIDUAL_DEFF_SMALLN_TOTAL, protein_tail =
+    ("ts", (d + d0) / (1 - sum w^2)^2).
+    """
+    fewpep = aqvariables.RESIDUAL_FEWPEP_CORRECTION
+    mixture = aqvariables.RESIDUAL_MIXTURE_CORRECTION
+    tref = aqvariables.RESIDUAL_T_REFERENCE
+    stats, nodes = [], []
+    for protnode in protnodes:
+        protnode.protein_vif = 1.0
+        protnode.protein_tail = None
+        s = _protein_class_stats(protnode)
+        if s is not None:
+            stats.append(s)
+            nodes.append(protnode)
+    if len(stats) < 10:
+        LOGGER.info("protein adjustments: only %d estimable proteins, skipped", len(stats))
+        return
+    # dataset class means (mean of the per-protein class means), floored at zero
+    mu_class = np.zeros(_N_LCA_CLASSES)
+    class_present = np.zeros(_N_LCA_CLASSES, dtype=bool)
+    for c in range(_N_LCA_CLASSES):
+        r = [s["sum_r"][c] / s["n_pairs"][c] for s in stats if s["n_pairs"][c] > 0]
+        if len(r) >= 10:
+            mu_class[c] = max(0.0, float(np.mean(r)))
+            class_present[c] = True
+    vifs = np.ones(len(stats))
+    info = []
+    if fewpep:
+        zb = np.array([n.z_val for p in protnodes for n in PreOrderIter(p)
+                       if n.type == "base" and np.isfinite(getattr(n, "z_val", np.nan))])
+        kappa = float(np.median(zb ** 2) / 0.45494) if zb.size else 1.0
+        within = [mu_class[c] for c in (1, 2, 3) if class_present[c]]
+        rho_pw = min(within) if within else 0.0
+        rho_fp = np.array([mu_class[0], rho_pw, rho_pw, rho_pw, rho_pw])
+        maxpep = aqvariables.RESIDUAL_FEWPEP_MAXPEP
+        f_fewpep = np.array([max(1.0, kappa * (s["sumw2"] + float(np.dot(s["wsum"], rho_fp))))
+                             if s["n_pep"] <= maxpep else 1.0 for s in stats])
+        vifs *= f_fewpep
+        info.append(f"few-peptide: kappa={kappa:.3f} rho0={mu_class[0]:.3f} rho_pw={rho_pw:.3f} "
+                    f"corrected={int((f_fewpep > 1).sum())}")
+    if mixture:
+        ok = np.array([s["n_pairs"][0] >= aqvariables.RESIDUAL_MIXTURE_MIN_PAIRS for s in stats])
+        mix_on = False
+        if ok.sum() >= aqvariables.RESIDUAL_MIXTURE_MIN_PROTEINS:
+            c_p = np.array([s["sum_r"][0] / s["n_pairs"][0] for s, k in zip(stats, ok) if k])
+            mix = _two_group_fit(c_p)
+            mix_on = (mix["dBIC"] > aqvariables.RESIDUAL_MIXTURE_MIN_DBIC
+                      and mix["mu_high"] >= aqvariables.RESIDUAL_MIXTURE_HIGH_MIN
+                      and mix["w_high"] >= aqvariables.RESIDUAL_MIXTURE_WEIGHT_MIN
+                      and mix["mu_high"] - mix["mu_low"]
+                      > aqvariables.RESIDUAL_MIXTURE_SEPARATION * mix["sd_low"])
+            info.append(f"mixture: on={mix_on} mu_low={mix['mu_low']:.3f} mu_high={mix['mu_high']:.3f} "
+                        f"w_high={mix['w_high']:.3f} dBIC={mix['dBIC']:.0f}")
+        else:
+            info.append(f"mixture: off (only {int(ok.sum())} proteins with a c_p)")
+        if mix_on:
+            p_high = np.zeros(len(stats))
+            p_high[ok] = mix["p_high"]
+            rho_grp = np.clip(p_high * mix["mu_high"] + (1 - p_high) * mix["mu_low"], 0.0, 0.99)
+            rho_mix = np.tile(mu_class, (len(stats), 1))
+            for c in range(_N_LCA_CLASSES):
+                if c == 0 or class_present[c]:
+                    rho_mix[:, c] = np.maximum(rho_mix[:, c], rho_grp)
+            num = np.array([s["sumw2"] + float(np.dot(s["wsum"], rho_mix[i])) for i, s in enumerate(stats)])
+            ref = np.array([s["sumw2"] + float(np.dot(s["wsum"], mu_class)) for s in stats])
+            m_p = np.maximum(num / np.where(ref > 0, ref, 1.0), 1.0)
+            vifs *= m_p
+            info.append(f"mixture corrected={int((m_p > 1).sum())}")
+    if tref:
+        d_res, d0 = _protein_prior_df(nodes)
+        smalln = aqvariables.RESIDUAL_DEFF_SMALLN_TOTAL
+        tail_on = bool(smalln) and d_res > 0 and d_res + 2 <= smalln
+        if tail_on:
+            for protnode, s in zip(nodes, stats):
+                share = min(max(1.0 - float(s["sumw2"]), 0.0), 1.0)
+                if share > 1e-6:
+                    protnode.protein_tail = ("ts", (d_res + d0) / share ** 2)
+        info.append(f"t reference: on={tail_on} d={d_res} d0={d0:.2f}")
+    for protnode, v in zip(nodes, vifs):
+        protnode.protein_vif = float(v)
+    msg = "protein adjustments: " + "  ".join(info)
+    LOGGER.info(msg)
+    print(msg, flush=True)
+
+
 def apply_residual_decorrelation(
     protnodes,
     df_c1_normed,
@@ -737,6 +989,19 @@ def apply_residual_decorrelation(
                     peptide_outlier_filtering=False,
                     aggregation_mode=aggregation_mode,
                 )
+
+    # step 4b: protein-level adjustments (few-peptide, optional mixture, t reference), measured
+    # on the final aggregate; the protein z is then re-aggregated with them
+    if (aqvariables.RESIDUAL_FEWPEP_CORRECTION or aqvariables.RESIDUAL_T_REFERENCE
+            or aqvariables.RESIDUAL_MIXTURE_CORRECTION):
+        apply_protein_adjustments(protnodes)
+        for protnode in protnodes:
+            aqcluster_utils.aggregate_node_properties(
+                protnode,
+                only_use_mainclust=True,
+                peptide_outlier_filtering=False,
+                aggregation_mode=aggregation_mode,
+            )
 
     # step 5: residual vectors are only needed during the sweep; remove them before
     # downstream ML reordering / JSON export to keep the tree serializable
