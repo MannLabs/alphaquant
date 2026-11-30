@@ -136,7 +136,7 @@ def analyze_condpair(*,runconfig, condpair):
                                                                         pval_threshold_basis = runconfig.cluster_threshold_pval, fcfc_threshold = runconfig.cluster_threshold_fcfc,
                                                                         take_median_ion=runconfig.take_median_ion, fcdiff_cutoff_clustermerge= runconfig.fcdiff_cutoff_clustermerge,
                                                                         aggregation_mode=runconfig.aggregation_mode,
-                                                                        cluster_threshold_ion_type=getattr(runconfig, "cluster_threshold_ion_type", 0.01))
+                                                                        level2pvalthresh=getattr(runconfig, "cluster_thresholds_per_level", None))
         protnodes.append(clustered_prot_node)
 
         if count_prots%100==0:

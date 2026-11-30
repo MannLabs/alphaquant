@@ -224,3 +224,36 @@ def test_get_multiple_testing_corrected_condensed_similarity_matrix():
     large_result = aq_clust_ions.get_multiple_testing_corrected_condensed_similarity_matrix(large_input)
     assert large_result.shape == large_input.shape, "Shape should be preserved for large inputs"
     assert np.all(large_result >= large_input), "All corrected p-values should be >= original p-values"
+
+
+def test_resolve_level2pvalthresh_defaults_and_partial_override():
+    assert aq_clust_ions.resolve_level2pvalthresh(None) == aq_clust_ions.LEVEL2PVALTHRESH
+    resolved = aq_clust_ions.resolve_level2pvalthresh({"seq": 1e-20})
+    assert resolved["seq"] == 1e-20
+    for level in ("ion_type", "mod_seq_charge", "mod_seq"):  # levels not given keep their defaults
+        assert resolved[level] == aq_clust_ions.LEVEL2PVALTHRESH[level]
+    assert aq_clust_ions.LEVEL2PVALTHRESH["seq"] == 0.2  # the module defaults are not modified
+
+
+@pytest.mark.parametrize("overrides", [{"peptide": 0.1}, {"seq": 0}, {"seq": 1.5}])
+def test_resolve_level2pvalthresh_rejects_invalid(overrides):
+    with pytest.raises(ValueError):
+        aq_clust_ions.resolve_level2pvalthresh(overrides)
+
+
+def test_get_pval_threshold_basis_per_level():
+    resolved = aq_clust_ions.resolve_level2pvalthresh({"seq": 1e-20, "ion_type": 0.05})
+    assert aq_clust_ions.get_pval_threshold_basis(anytree.Node("g", level="gene"), 0.001, resolved) == 0.001
+    assert aq_clust_ions.get_pval_threshold_basis(anytree.Node("s", level="seq"), 0.001, resolved) == 1e-20
+    assert aq_clust_ions.get_pval_threshold_basis(anytree.Node("i", level="ion_type"), 0.001, resolved) == 0.05
+    assert aq_clust_ions.get_pval_threshold_basis(anytree.Node("m", level="mod_seq"), 0.001, resolved) == 1e-20
+    assert aq_clust_ions.get_pval_threshold_basis(anytree.Node("s", level="seq"), 0.001, None) == 0.2
+
+
+def test_run_pipeline_resolve_cluster_thresholds():
+    import alphaquant.run_pipeline as aq_run
+    assert aq_run.resolve_cluster_thresholds(None, None) == aq_clust_ions.LEVEL2PVALTHRESH
+    assert aq_run.resolve_cluster_thresholds({"seq": 1e-20}, 0.05) == {**aq_clust_ions.LEVEL2PVALTHRESH,
+                                                                        "seq": 1e-20, "ion_type": 0.05}
+    with pytest.raises(ValueError):
+        aq_run.resolve_cluster_thresholds({"ion_type": 0.05}, 0.01)

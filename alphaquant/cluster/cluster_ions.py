@@ -47,13 +47,21 @@ LEVEL_NAMES = ['ion_type', 'mod_seq_charge', 'mod_seq', 'seq']
 MAPPING_DICT = {'SEQ':'seq', 'MOD':'mod_seq', 'CHARGE':'mod_seq_charge', 'MS1ISOTOPES':'ms1_isotopes','FRGION':'frgion', 'PRECURSOR' : 'precursor'}
 FCDIFF_CUTOFF_CLUSTERMERGE = 0
 
-LEVEL2PVALTHRESH = {'ion_type':0.01, 'mod_seq_charge':0.01, 'mod_seq':1e-20, 'seq':0.2} #the pval threshold is only set at the gene level, the rest of the levels are set as specified here. The threshold applies to the children of the node
+# Default clustering p-value thresholds below the gene level (the gene level uses run_pipeline's
+# cluster_threshold_pval). Each threshold applies to the children of a node of that level: ion_type ->
+# the ions of one type (e.g. the fragments of a precursor), mod_seq_charge -> the ion types (fragments,
+# MS1, precursor) of a charged precursor, mod_seq -> the charge states of a modified peptide, seq -> the
+# modification forms (e.g. unmodified vs. oxidised) of a peptide sequence. Children are split if their
+# BY-corrected similarity p-value is below the threshold, so a lower threshold splits less.
+# Override any subset per run via run_pipeline(cluster_thresholds_per_level=...).
+# 'seq' was 1e-20 before commit ca28461 (2025-08-21).
+LEVEL2PVALTHRESH = {'ion_type':0.01, 'mod_seq_charge':0.01, 'mod_seq':1e-20, 'seq':0.2}
 
 
 
 
 
-def get_scored_clusterselected_ions(gene_name, diffions, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, take_median_ion, fcdiff_cutoff_clustermerge, aggregation_mode="stouffer_decorrelation", cluster_threshold_ion_type=0.01):
+def get_scored_clusterselected_ions(gene_name, diffions, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, take_median_ion, fcdiff_cutoff_clustermerge, aggregation_mode="stouffer_decorrelation", level2pvalthresh=None):
     """Main entry point for hierarchical clustering and tree-based quantification of a protein.
 
     This function creates a hierarchical tree structure from fragment ions up to the protein level
@@ -73,6 +81,8 @@ def get_scored_clusterselected_ions(gene_name, diffions, normed_c1, normed_c2, i
         take_median_ion: If True, use median-centered ions for clustering
         fcdiff_cutoff_clustermerge: Fold-change threshold for merging similar clusters
         aggregation_mode: Strategy for combining child z-values (see cluster_utils.AGGREGATION_MODES)
+        level2pvalthresh: {level: p-value threshold} for the levels below the gene level, as returned by
+            ``resolve_level2pvalthresh``; None means ``LEVEL2PVALTHRESH``
 
     Returns:
         anytree.Node: Root node of the hierarchical tree containing all statistics and clustering results
@@ -88,7 +98,7 @@ def get_scored_clusterselected_ions(gene_name, diffions, normed_c1, normed_c2, i
     root_node = create_hierarchical_ion_grouping(gene_name, diffions)
     add_reduced_names_to_root(root_node)
     #LOGGER.info(anytree.RenderTree(root_node))
-    root_node_clust = cluster_along_specified_levels(root_node, name2diffion, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, take_median_ion, aggregation_mode=aggregation_mode, cluster_threshold_ion_type=cluster_threshold_ion_type)
+    root_node_clust = cluster_along_specified_levels(root_node, name2diffion, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, take_median_ion, aggregation_mode=aggregation_mode, level2pvalthresh=level2pvalthresh)
 
     level_sorted_nodes = [[node for node in children] for children in anytree.ZigZagGroupIter(root_node_clust)]
     level_sorted_nodes.reverse() #the base nodes are first
@@ -139,7 +149,7 @@ def add_reduced_names_to_root(node):
 
 
 import pandas as pd
-def cluster_along_specified_levels(root_node, ionname2diffion, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, take_median_ion, aggregation_mode="stouffer_decorrelation", cluster_threshold_ion_type=0.01):#~60% of overall runtime
+def cluster_along_specified_levels(root_node, ionname2diffion, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, take_median_ion, aggregation_mode="stouffer_decorrelation", level2pvalthresh=None):#~60% of overall runtime
     """Performs hierarchical clustering at each level of the tree from bottom to top.
 
     Starting from base ions (fragments/MS1), this function iterates through each level
@@ -214,7 +224,7 @@ def cluster_along_specified_levels(root_node, ionname2diffion, normed_c1, normed
                     if take_median_ion:
                         grouped_mainclust_leafs = aqcluster_utils.select_median_fc_leafs(grouped_mainclust_leafs)
                     diffions = aqcluster_utils.map_grouped_leafs_to_diffions(grouped_mainclust_leafs, ionname2diffion) #the diffions are the ions that are actually compared
-                    childnode2clust = find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, cluster_threshold_ion_type=cluster_threshold_ion_type) #the clustering is performed on the child nodes
+                    childnode2clust = find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, level2pvalthresh=level2pvalthresh) #the clustering is performed on the child nodes
                     childnode2clust = merge_similar_clusters_if_applicable(childnode2clust, type_node, fcdiff_cutoff_clustermerge = FCDIFF_CUTOFF_CLUSTERMERGE)
                     childnode2clust = aq_cluster_sorting.decide_cluster_order(childnode2clust)
 
@@ -233,7 +243,7 @@ def get_childnode2clust_for_single_ion(type_node):
     return {type_node.children[0]: 0}
 
 
-def find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, cluster_threshold_ion_type=0.01):
+def find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2diffDist, p2z, deedpair2doublediffdist, pval_threshold_basis, fcfc_threshold, level2pvalthresh=None):
     """Cluster sibling ions by the similarity of their fold changes (proteoform inference).
 
     For each pair of sibling ion groups, a *double-differential* test
@@ -265,14 +275,15 @@ def find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2dif
             ``LEVEL2PVALTHRESH``
         fcfc_threshold: Minimum fold-change difference below which two ion groups
             are assumed similar without a formal test
-        cluster_threshold_ion_type: P-value threshold at the ion_type level
+        level2pvalthresh: {level: p-value threshold} for the levels below the gene level; None means
+            ``LEVEL2PVALTHRESH``
 
     Returns:
         list[tuple[Node, int]]: Pairs of (child node, cluster index) sorted by
             node name for reproducibility
     """
 
-    pval_threshold_basis = get_pval_threshold_basis(type_node, pval_threshold_basis, cluster_threshold_ion_type=cluster_threshold_ion_type)
+    pval_threshold_basis = get_pval_threshold_basis(type_node, pval_threshold_basis, level2pvalthresh=level2pvalthresh)
     diffions_idxs = [[x] for x in range(len(diffions))]
     diffions_fcs = aqcluster_utils.get_fcs_ions(diffions)
     #mt_corrected_pval_thresh = pval_threshold_basis/len(diffions)
@@ -299,12 +310,31 @@ def find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2dif
 
     return childnode2clust
 
-def get_pval_threshold_basis(type_node, pval_threshold_basis, cluster_threshold_ion_type=0.01): #the pval threshold is only set at the gene level, the rest of the levels are set as specified in the LEVEL2PVALTHRESH dictionary
+def get_pval_threshold_basis(type_node, pval_threshold_basis, level2pvalthresh=None):
+    """P-value threshold for clustering the children of ``type_node``: ``pval_threshold_basis``
+    (run_pipeline ``cluster_threshold_pval``) at the gene level, otherwise the level's entry in
+    ``level2pvalthresh`` (run_pipeline ``cluster_thresholds_per_level``, resolved), or in ``LEVEL2PVALTHRESH``
+    if None."""
     if type_node.level == "gene":
         return pval_threshold_basis
-    if type_node.level == "ion_type":
-        return cluster_threshold_ion_type
-    return LEVEL2PVALTHRESH.get(type_node.level, 0.2)
+    thresholds = LEVEL2PVALTHRESH if level2pvalthresh is None else level2pvalthresh
+    return thresholds.get(type_node.level, 0.2)
+
+
+def resolve_level2pvalthresh(overrides=None):
+    """Clustering p-value thresholds for all levels below the gene level: the defaults in
+    ``LEVEL2PVALTHRESH`` with ``overrides`` (a dict with any subset of the levels) applied.
+
+    Raises ValueError for unknown levels or thresholds outside (0, 1].
+    """
+    overrides = dict(overrides or {})
+    unknown = sorted(set(overrides) - set(LEVEL2PVALTHRESH))
+    if unknown:
+        raise ValueError(f"unknown clustering level(s) {unknown}; valid levels: {list(LEVEL2PVALTHRESH)}")
+    for level, threshold in overrides.items():
+        if not 0 < float(threshold) <= 1:
+            raise ValueError(f"clustering threshold for level '{level}' must be in (0, 1], got {threshold}")
+    return {**LEVEL2PVALTHRESH, **{level: float(threshold) for level, threshold in overrides.items()}}
 
 def get_multiple_testing_corrected_condensed_similarity_matrix(condensed_distance_matrix: np.array):
     """Apply Benjamini-Yekutieli FDR correction to pairwise ion-similarity p-values.

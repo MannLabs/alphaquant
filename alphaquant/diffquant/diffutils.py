@@ -281,7 +281,9 @@ def get_methods_dict_from_local_vars(local_vars):
     allowed_types = (bool, int, float, str, type(None))
 
     for x, value in local_vars.items():
-        if not isinstance(value, allowed_types):
+        is_flat_dict = (isinstance(value, dict) and
+                        all(isinstance(k, str) and isinstance(v, allowed_types) for k, v in value.items()))
+        if not (isinstance(value, allowed_types) or is_flat_dict):  # e.g. cluster_thresholds_per_level
             continue
 
         if (("_df" not in x) and ('condpair' not in x) and ('sys'!=x) and ('runconfig' != x)):

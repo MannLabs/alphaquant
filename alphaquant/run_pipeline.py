@@ -3,7 +3,7 @@ import re
 import pathlib
 import pandas as pd
 from itertools import combinations
-from typing import Optional, List, Tuple, Union
+from typing import Dict, Optional, List, Tuple, Union
 import pandas as pd
 
 import alphaquant.diffquant.diffutils as aq_diffquant_utils
@@ -19,6 +19,7 @@ import alphaquant.classify.ml_info_table as aq_ml_info_table
 import alphaquant.quant_reader.quant_reader_manager as abquantreader
 import alphaquant.tables.alphadia_reader as aq_table_alphadiareader
 import alphaquant.diffquant.condpair_analysis as aqcondpair
+import alphaquant.cluster.cluster_ions as aqclust_ions
 import alphaquant.multicond.median_condition_creation as aqmediancreation
 import alphaquant.multicond.median_condition_analysis as aqmediancond
 import alphaquant.tables.misctables as aq_tablewriter_misc
@@ -27,6 +28,19 @@ import logging
 import shutil
 LOGGER = logging.getLogger(__name__)
 
+
+
+def resolve_cluster_thresholds(cluster_thresholds_per_level: Optional[Dict[str, float]],
+                               cluster_threshold_ion_type: Optional[float]) -> Dict[str, float]:
+    """Clustering thresholds of all levels below the gene level (defaults with the given levels replaced).
+    Called before any processing, so invalid levels or values fail immediately."""
+    overrides = dict(cluster_thresholds_per_level or {})
+    if cluster_threshold_ion_type is not None:
+        if "ion_type" in overrides:
+            raise ValueError("set the ion_type threshold either via cluster_threshold_ion_type or via "
+                             "cluster_thresholds_per_level['ion_type'], not both")
+        overrides["ion_type"] = cluster_threshold_ion_type
+    return aqclust_ions.resolve_level2pvalthresh(overrides)
 
 
 class ConfigOfRunPipeline:
@@ -53,7 +67,8 @@ def run_pipeline(input_file: str,
                 minpep: int = 1,
                 organism: Optional[str] = None,
                 cluster_threshold_pval: float = 0.001,
-                cluster_threshold_ion_type: float = 0.01,
+                cluster_threshold_ion_type: Optional[float] = None,
+                cluster_thresholds_per_level: Optional[Dict[str, float]] = None,
                 cluster_threshold_fcfc: float = 0,
                 fcdiff_cutoff_clustermerge = 0.5,
                 use_ml: bool = True,
@@ -131,7 +146,16 @@ def run_pipeline(input_file: str,
     minpep (int): Minimum number of peptides required per protein. Defaults to 1.
     organism (str): Organism name for PTM mapping (e.g., 'human', 'mouse'). Required if perform_ptm_mapping is True.
     cluster_threshold_pval (float): P-value threshold for statistical clustering at the protein/gene level. Defaults to 0.001.
-    cluster_threshold_ion_type (float): P-value threshold for clustering at the fragment/MS1 isotope (ion_type) level. Defaults to 0.01.
+    cluster_threshold_ion_type (float): Shorthand for cluster_thresholds_per_level={"ion_type": value}. Defaults to None (level default 0.01).
+    cluster_thresholds_per_level (dict): P-value thresholds for the clustering below the protein/gene level, {level: threshold}
+        for any subset of the levels; levels not given keep their defaults (alphaquant.cluster.cluster_ions.LEVEL2PVALTHRESH):
+        - "ion_type" (0.01): the ions of one type, e.g. the fragments of a precursor
+        - "mod_seq_charge" (0.01): the ion types (fragments, MS1, precursor) of one charged precursor
+        - "mod_seq" (1e-20, practically never split): the charge states of one modified peptide
+        - "seq" (0.2; 1e-20 before commit ca28461, 2025-08-21): the modification forms (e.g. unmodified vs. oxidised) of one peptide
+        Children are split if their BY-corrected similarity p-value is below the threshold (lower threshold = fewer splits).
+        Example: cluster_thresholds_per_level={"seq": 1e-20}. Defaults to None (all defaults). The resolved thresholds of all
+        levels are written to aq_parameters.yaml.
     cluster_threshold_fcfc (float): Fold change threshold for clustering. Defaults to 0.
     fcdiff_cutoff_clustermerge (float): Fold change difference cutoff for merging peptide clusters. Defaults to 0.5.
     use_ml (bool): Enable machine learning analysis. Defaults to True.
@@ -291,6 +315,8 @@ def run_pipeline(input_file: str,
         valid_values_filter_mode = "per_condition"
         LOGGER.warning("you set the parameter 'minrep_c1' and 'minrep_c2', which is deprecated. Please use 'min_valid_values_c1' and 'min_valid_values_c2' instead.")
     #########################################################
+
+    cluster_thresholds_per_level = resolve_cluster_thresholds(cluster_thresholds_per_level, cluster_threshold_ion_type)
 
 
 
