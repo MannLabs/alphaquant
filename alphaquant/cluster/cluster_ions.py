@@ -282,6 +282,14 @@ def find_fold_change_clusters(type_node, diffions, normed_c1, normed_c2, ion2dif
     condensed_distance_matrix_mt_corrected = 1/condensed_similarity_matrix_mt_corrected
 
     after_clust = scipy.cluster.hierarchy.ward(condensed_distance_matrix_mt_corrected)
+    if not scipy.cluster.hierarchy.is_valid_linkage(after_clust):
+        # With many exactly identical distances (e.g. most corrected similarity p-values = 1), scipy's Ward
+        # (nearest-neighbour chain) can return an invalid linkage that merges a cluster with itself, and
+        # fcluster raises "Linkage 'Z' uses the same cluster more than once" (seen for Dync1h1, 154 peptides).
+        # Break the exact ties deterministically (relative change <= len * 1e-12) and recompute.
+        LOGGER.warning(f"invalid Ward linkage for {type_node.level} {type_node.name} ({len(diffions)} children, tied distances); recomputing with deterministic tie-break")
+        tiebroken = condensed_distance_matrix_mt_corrected * (1 + np.arange(len(condensed_distance_matrix_mt_corrected)) * 1e-12)
+        after_clust = scipy.cluster.hierarchy.ward(tiebroken)
     clustered = scipy.cluster.hierarchy.fcluster(after_clust, 1/(pval_threshold_basis), criterion='distance')
     clustered = aqcluster_utils.exchange_cluster_idxs(clustered)
 
