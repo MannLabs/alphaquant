@@ -240,54 +240,81 @@ class TestBackgroundDistributionCaching:
 
 
 # ---------------------------------------------------------------------------
-# Tests for _split_by_ion_type, _has_multiple_ion_types, and split background building
-# (new on add_summarization_approach branch)
+# Split backgrounds per ion type: the ion types come from the input config's ion_hierarchy
+# (aqvariables.get_ion_type_markers)
 # ---------------------------------------------------------------------------
 import alphaquant.config.variables as aqvariables
 
-
-class TestSplitByIonType:
-    def test_correct_masks(self):
-        index = pd.Index([
-            "PEP1_FRGION_y3",
-            "PEP1_FRGION_y4",
-            "PEP2_MS1ISOTOPES_0",
-            "PEP2_MS1ISOTOPES_1",
-        ])
-        result = aq_diff_bg.ConditionBackgrounds._split_by_ion_type(index)
-        assert list(result["FRGION"]) == [True, True, False, False]
-        assert list(result["MS1ISOTOPES"]) == [False, False, True, True]
-
-    def test_all_frgion(self):
-        index = pd.Index(["A_FRGION_y1", "B_FRGION_b2"])
-        result = aq_diff_bg.ConditionBackgrounds._split_by_ion_type(index)
-        assert result["FRGION"].all()
-        assert not result["MS1ISOTOPES"].any()
-
-    def test_empty_index(self):
-        index = pd.Index([])
-        result = aq_diff_bg.ConditionBackgrounds._split_by_ion_type(index)
-        assert len(result["FRGION"]) == 0
-        assert len(result["MS1ISOTOPES"]) == 0
+FRAGION = {"order": ["SEQ", "MOD", "CHARGE", "FRGION"]}
+MS1ISO = {"order": ["SEQ", "MOD", "CHARGE", "MS1ISOTOPES"]}
+PRECURSOR = {"order": ["SEQ", "MOD", "CHARGE", "PRECURSOR"]}
+PRECURSOR_AT_CHARGE = {"order": ["SEQ", "MOD", "CHARGE"]}
+MARKERS_FRG_MS1 = {"fragion": "FRGION", "ms1iso": "MS1ISOTOPES"}
+MARKERS_FRG_MS1_PREC = {**MARKERS_FRG_MS1, "precursor": "PRECURSOR"}
 
 
-class TestHasMultipleIonTypes:
+class _ConfigRestore:
     def setup_method(self):
         self._original_config = aqvariables.CONFIG_DICT
 
     def teardown_method(self):
         aqvariables.CONFIG_DICT = self._original_config
 
-    def test_true_when_both_present(self):
-        aqvariables.CONFIG_DICT = {
-            "ion_hierarchy": {"fragion": {}, "ms1iso": {}}
-        }
+
+class TestGetIonTypeMarkers(_ConfigRestore):
+    def test_markers_from_config(self):
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "ms1iso": MS1ISO, "precursor": PRECURSOR}}
+        assert aqvariables.get_ion_type_markers() == MARKERS_FRG_MS1_PREC
+
+    def test_empty_when_config_is_none(self):
+        aqvariables.CONFIG_DICT = None
+        assert aqvariables.get_ion_type_markers() == {}
+
+    def test_empty_when_a_type_ends_at_a_structural_level(self):
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "precursor": PRECURSOR_AT_CHARGE}}
+        assert aqvariables.get_ion_type_markers() == {}
+
+    def test_empty_when_markers_are_not_unique(self):
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "fragion2": FRAGION}}
+        assert aqvariables.get_ion_type_markers() == {}
+
+
+class TestSplitByIonType:
+    def test_correct_masks(self):
+        index = pd.Index(["PEP1_FRGION_y3", "PEP1_FRGION_y4", "PEP2_MS1ISOTOPES_0", "PEP2_MS1ISOTOPES_1"])
+        result = aq_diff_bg.ConditionBackgrounds._split_by_ion_type(index, MARKERS_FRG_MS1)
+        assert list(result["fragion"]) == [True, True, False, False]
+        assert list(result["ms1iso"]) == [False, False, True, True]
+
+    def test_precursor_ions_get_their_own_mask(self):
+        index = pd.Index([
+            "SEQ_A_MOD__A__CHARGE_2_FRGION_y3_noloss_1",
+            "SEQ_A_MOD__A__CHARGE_2_MS1ISOTOPES_2",
+            "SEQ_A_MOD__A__CHARGE_2_PRECURSOR_2",
+        ])
+        result = aq_diff_bg.ConditionBackgrounds._split_by_ion_type(index, MARKERS_FRG_MS1_PREC)
+        assert list(result["fragion"]) == [True, False, False]
+        assert list(result["ms1iso"]) == [False, True, False]
+        assert list(result["precursor"]) == [False, False, True]
+
+    def test_none_when_an_ion_matches_no_type(self):
+        """Regression: an ion type missing from the split (PRECURSOR) used to get no background."""
+        index = pd.Index(["PEP1_FRGION_y3", "PEP2_MS1ISOTOPES_0", "PEP3_PRECURSOR_2"])
+        assert aq_diff_bg.ConditionBackgrounds._split_by_ion_type(index, MARKERS_FRG_MS1) is None
+
+    def test_empty_index(self):
+        result = aq_diff_bg.ConditionBackgrounds._split_by_ion_type(pd.Index([]), MARKERS_FRG_MS1)
+        assert len(result["fragion"]) == 0
+        assert len(result["ms1iso"]) == 0
+
+
+class TestHasMultipleIonTypes(_ConfigRestore):
+    def test_true_when_two_types(self):
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "ms1iso": MS1ISO}}
         assert aq_diff_bg.ConditionBackgrounds._has_multiple_ion_types() is True
 
     def test_false_when_only_fragion(self):
-        aqvariables.CONFIG_DICT = {
-            "ion_hierarchy": {"fragion": {}}
-        }
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION}}
         assert aq_diff_bg.ConditionBackgrounds._has_multiple_ion_types() is False
 
     def test_false_when_config_is_none(self):
@@ -295,39 +322,52 @@ class TestHasMultipleIonTypes:
         assert aq_diff_bg.ConditionBackgrounds._has_multiple_ion_types() is False
 
 
-class TestConditionBackgroundsSplit:
+class TestConditionBackgroundsSplit(_ConfigRestore):
     """Integration-level tests: verify split vs. single-pool mode."""
 
-    def _make_mixed_df(self, n_frg=50, n_ms1=50, n_samples=4):
+    def _make_df(self, n_per_type, n_samples=4):
         rng = np.random.RandomState(42)
-        frg_names = [f"PEP{i}_FRGION_y{j}" for i in range(n_frg) for j in [1]]
-        ms1_names = [f"PEP{i}_MS1ISOTOPES_{j}" for i in range(n_ms1) for j in [0]]
-        all_names = frg_names + ms1_names
-        data = 10 + rng.randn(len(all_names), n_samples)
-        cols = [f"S{i}" for i in range(n_samples)]
-        return pd.DataFrame(data, index=all_names, columns=cols)
-
-    def setup_method(self):
-        self._original_config = aqvariables.CONFIG_DICT
-
-    def teardown_method(self):
-        aqvariables.CONFIG_DICT = self._original_config
+        names = [f"PEP{i}_{marker}_1" for marker, n in n_per_type.items() for i in range(n)]
+        data = 10 + rng.randn(len(names), n_samples)
+        return pd.DataFrame(data, index=names, columns=[f"S{i}" for i in range(n_samples)])
 
     def test_split_mode_assigns_all_ions(self):
-        aqvariables.CONFIG_DICT = {
-            "ion_hierarchy": {"fragion": {}, "ms1iso": {}}
-        }
-        df = self._make_mixed_df()
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "ms1iso": MS1ISO}}
+        df = self._make_df({"FRGION": 50, "MS1ISOTOPES": 50})
+        cb = aq_diff_bg.ConditionBackgrounds(df, {}, split_by_ion_type=True)
+        assert set(cb.ion2background.keys()) == set(df.index)
+
+    def test_split_mode_keeps_precursor_ions_in_own_pool(self):
+        """Regression: PRECURSOR ions (diann_precursor_fragion_ms1_*) used to get no background."""
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "ms1iso": MS1ISO, "precursor": PRECURSOR}}
+        df = self._make_df({"FRGION": 50, "MS1ISOTOPES": 50, "PRECURSOR": 30})
+        cb = aq_diff_bg.ConditionBackgrounds(df, {}, split_by_ion_type=True)
+        assert set(cb.ion2background.keys()) == set(df.index)
+        assert set(cb.ion2nonNanvals.keys()) == set(df.index)
+        prec_bgs = {id(bg) for ion, bg in cb.ion2background.items() if "_PRECURSOR_" in ion}
+        other_bgs = {id(bg) for ion, bg in cb.ion2background.items() if "_PRECURSOR_" not in ion}
+        assert prec_bgs.isdisjoint(other_bgs)
+
+    def test_split_mode_small_type_falls_back_to_single_pool(self):
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "ms1iso": MS1ISO, "precursor": PRECURSOR}}
+        df = self._make_df({"FRGION": 50, "MS1ISOTOPES": 50, "PRECURSOR": 3})
+        cb = aq_diff_bg.ConditionBackgrounds(df, {}, split_by_ion_type=True)
+        assert set(cb.ion2background.keys()) == set(df.index)
+
+    def test_split_mode_unassignable_ions_fall_back_to_single_pool(self):
+        aqvariables.CONFIG_DICT = {"ion_hierarchy": {"fragion": FRAGION, "ms1iso": MS1ISO}}
+        df = self._make_df({"FRGION": 50, "MS1ISOTOPES": 50, "PRECURSOR": 30})
         cb = aq_diff_bg.ConditionBackgrounds(df, {}, split_by_ion_type=True)
         assert set(cb.ion2background.keys()) == set(df.index)
 
     def test_single_pool_mode_assigns_all_ions(self):
-        df = self._make_mixed_df()
+        df = self._make_df({"FRGION": 50, "MS1ISOTOPES": 50})
         cb = aq_diff_bg.ConditionBackgrounds(df, {}, split_by_ion_type=False)
         assert set(cb.ion2background.keys()) == set(df.index)
 
     def test_split_false_when_config_missing(self):
         aqvariables.CONFIG_DICT = None
-        df = self._make_mixed_df()
+        df = self._make_df({"FRGION": 50, "MS1ISOTOPES": 50})
         cb = aq_diff_bg.ConditionBackgrounds(df, {}, split_by_ion_type=True)
         assert set(cb.ion2background.keys()) == set(df.index)
+

@@ -161,6 +161,36 @@ def set_ptm_fragment_selection(is_ptm: bool):
     global PTM_FRAGMENT_SELECTION
     PTM_FRAGMENT_SELECTION = bool(is_ptm)
 
+_STRUCTURAL_ION_LEVELS = {"SEQ", "MOD", "CHARGE"}
+
+
+def get_ion_type_markers():
+    """Ion type -> marker in the ion names, derived from the active input config.
+
+    Each entry of the config's ``ion_hierarchy`` (e.g. fragion, ms1iso,
+    precursor) ends its ``order`` with the level that identifies the ion type in
+    the ion names, e.g. ``FRGION`` in ``SEQ_..._CHARGE_2_FRGION_0``.
+
+    Returns:
+        dict: e.g. ``{"fragion": "FRGION", "ms1iso": "MS1ISOTOPES", "precursor": "PRECURSOR"}``;
+        empty if no config is set or the types cannot be told apart by their
+        names (a type ending at a structural level such as CHARGE, or two types
+        with the same marker).
+    """
+    if CONFIG_DICT is None:
+        return {}
+    ion_hierarchy = CONFIG_DICT.get("ion_hierarchy") or {}
+    markers = {}
+    for ion_type, spec in ion_hierarchy.items():
+        order = (spec or {}).get("order") or []
+        if not order or order[-1] in _STRUCTURAL_ION_LEVELS:
+            return {}
+        markers[ion_type] = order[-1]
+    if len(set(markers.values())) != len(markers):
+        return {}
+    return markers
+
+
 def set_input_config(input_type, config_dict):
     """Store the detected input type and its full config dict as module globals.
 

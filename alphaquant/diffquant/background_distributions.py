@@ -20,9 +20,9 @@ class ConditionBackgrounds():
     """Orchestrates background distribution calculation.
 
     For single-pool mode, delegates to one ``_BackgroundCalculation``.
-    When ``split_by_ion_type=True`` and the config defines both fragment ions
-    and MS1 isotopes, runs a separate calculation per ion type and combines
-    the resulting per-ion dicts.
+    When ``split_by_ion_type=True`` and the input config defines more than one
+    ion type (``ion_hierarchy``, e.g. fragion, ms1iso, precursor), runs a
+    separate calculation per ion type and combines the resulting per-ion dicts.
     """
 
     def __init__(self, normed_condition_df, p2z, ion2varscore=None, split_by_ion_type=False):
@@ -36,8 +36,8 @@ class ConditionBackgrounds():
                 scores used for sorting ions before background partitioning.
                 When None, ions are sorted by median intensity.
             split_by_ion_type (bool): If True **and** the current config
-                defines both fragment ions and MS1 isotopes, build separate
-                background pools for each ion type.  Defaults to False.
+                defines more than one ion type, build separate background
+                pools for each ion type.  Defaults to False.
         """
         self.ion2background = {}
         self.ion2nonNanvals = {}
@@ -57,18 +57,23 @@ class ConditionBackgrounds():
         self._update_backgrounds(calc)
 
     def _build_split(self, normed_condition_df, p2z, ion2varscore):
-        """Run a separate calculation for fragment ions and MS1 isotopes.
+        """Run a separate calculation per ion type of the input config.
 
-        Falls back to single-pool when either subset has fewer than 10 ions.
+        The ion types and their name markers come from the config's
+        ``ion_hierarchy`` (``aqvariables.get_ion_type_markers``), e.g. fragion,
+        ms1iso and precursor for ``diann_precursor_fragion_ms1_*``.
+        Falls back to single-pool when the ions cannot be assigned to exactly one
+        type each, or when any type has fewer than 10 ions.
         """
-        ion_type_group = self._split_by_ion_type(normed_condition_df.index)
-        if ion_type_group["FRGION"].sum() < 10 or ion_type_group["MS1ISOTOPES"].sum() < 10:
+        ion_type_masks = self._split_by_ion_type(normed_condition_df.index,
+                                                 aqvariables.get_ion_type_markers())
+        if ion_type_masks is None or any(mask.sum() < 10 for mask in ion_type_masks.values()):
             self._build_single(normed_condition_df, p2z, ion2varscore)
             return
 
-        for marker, mask in ion_type_group.items():
+        for ion_type, mask in ion_type_masks.items():
             sub_df = normed_condition_df.loc[mask].copy()
-            LOGGER.info(f"Building background for ion type '{marker}' ({len(sub_df)} ions)")
+            LOGGER.info(f"Building background for ion type '{ion_type}' ({len(sub_df)} ions)")
             calc = _BackgroundCalculation(sub_df, p2z, ion2varscore=ion2varscore)
             self._update_backgrounds(calc)
 
@@ -80,19 +85,32 @@ class ConditionBackgrounds():
 
     @staticmethod
     def _has_multiple_ion_types():
-        """Return True if the config defines both fragment ions and MS1 isotopes."""
-        if aqvariables.CONFIG_DICT is None:
-            return False
-        ion_hierarchy = aqvariables.CONFIG_DICT.get("ion_hierarchy", {})
-        return "fragion" in ion_hierarchy and "ms1iso" in ion_hierarchy
+        """Return True if the input config defines more than one distinguishable ion type."""
+        return len(aqvariables.get_ion_type_markers()) > 1
 
     @staticmethod
-    def _split_by_ion_type(index):
-        """Split an index into fragment-ion and MS1-isotope subsets."""
-        index_str = np.array([str(x) for x in index])
-        frgion_mask = np.array(["FRGION" in s for s in index_str])
-        ms1_mask = np.array(["MS1ISOTOPES" in s for s in index_str])
-        return {"FRGION": frgion_mask, "MS1ISOTOPES": ms1_mask}
+    def _split_by_ion_type(index, ion_type_markers):
+        """Boolean mask per ion type, from the name marker of each type (``..._CHARGE_2_FRGION_0``).
+
+        Args:
+            index: ion names.
+            ion_type_markers (dict): ion type -> marker, see ``aqvariables.get_ion_type_markers``.
+
+        Returns:
+            dict ion type -> mask, or None if not every ion matches exactly one
+            marker (then no ion may be left without a background, so the caller
+            uses a single pool).
+        """
+        index_str = [str(x) for x in index]
+        masks = {ion_type: np.array([f"_{marker}_" in s for s in index_str], dtype=bool)
+                 for ion_type, marker in ion_type_markers.items()}
+        n_matches = np.sum(list(masks.values()), axis=0) if masks else np.zeros(len(index_str))
+        if not np.all(n_matches == 1):
+            if len(index_str) > 0:
+                LOGGER.warning(f"{int(np.sum(n_matches != 1))} of {len(index_str)} ions match not exactly one "
+                               f"ion type marker {list(ion_type_markers.values())}; using a single background pool")
+            return None
+        return masks
 
 
 class _BackgroundCalculation():
