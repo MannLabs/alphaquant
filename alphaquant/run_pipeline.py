@@ -79,7 +79,7 @@ def run_pipeline(input_file: str,
                 residual_deff_correction: bool = True,
                 residual_deff_gate_tolerance: Optional[float] = 0.05,
                 residual_deff_smalln_total: int = 7,
-                residual_fewpep_correction: bool = True,
+                residual_fewpep_correction: Optional[bool] = None,
                 residual_t_reference: bool = True,
                 residual_mixture_correction: bool = False,
                 residual_decorr_corr_mode: str = "cap",
@@ -206,7 +206,11 @@ def run_pipeline(input_file: str,
         fallback and always use survivor correlations. Defaults to 7.
     residual_fewpep_correction (bool): Protein-level variance inflation for proteins with at
         most three surviving peptides, where the peptide-level design effect has little to
-        act on (Statistical Supplement 4.5). Can only reduce significance. Defaults to True.
+        act on (Statistical Supplement 4.5). Can only reduce significance. Defaults to None,
+        which resolves to True, except in PTM mode (perform_ptm_mapping or
+        ptm_fragment_selection), where it resolves to False: a site is almost always a single
+        peptide, and the correction's ion-level dispersion factor, estimated from the observed
+        comparison, is inflated by truly regulated sites. An explicit True/False is always used.
     residual_t_reference (bool): At small designs (n_total <= residual_deff_smalln_total) the
         protein p-value is read from a t distribution with empirical-Bayes degrees of freedom
         instead of the normal, never smaller than the normal p-value (Statistical Supplement
@@ -385,6 +389,10 @@ def run_pipeline(input_file: str,
     aqvariables.set_residual_deff_correction(residual_deff_correction)
     aqvariables.set_residual_deff_gate_tolerance(residual_deff_gate_tolerance)
     aqvariables.set_residual_deff_smalln_total(residual_deff_smalln_total)
+    if residual_fewpep_correction is None:
+        residual_fewpep_correction = not (perform_ptm_mapping or ptm_fragment_selection)
+        if not residual_fewpep_correction:
+            LOGGER.info("PTM mode: few-peptide correction off by default (residual_fewpep_correction=False)")
     aqvariables.set_residual_protein_adjustments(residual_fewpep_correction, residual_t_reference,
                                                  residual_mixture_correction)
     aqvariables.set_residual_decorr_corr_mode(residual_decorr_corr_mode)
