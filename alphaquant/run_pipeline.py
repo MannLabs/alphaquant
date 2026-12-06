@@ -64,6 +64,9 @@ def run_pipeline(input_file: str,
                 residual_deff_correction: bool = True,
                 residual_deff_gate_tolerance: Optional[float] = 0.05,
                 residual_deff_smalln_total: int = 7,
+                residual_fewpep_correction: Optional[bool] = None,
+                residual_t_reference: bool = True,
+                residual_mixture_correction: bool = False,
                 residual_decorr_corr_mode: str = "cap",
                 residual_decorr_corr_cap: int = 10,
                 max_peptides_per_protein: Optional[int] = None,
@@ -177,6 +180,12 @@ def run_pipeline(input_file: str,
         the Stouffer sum (a balanced 3v3 design then runs anti-conservative). The raw
         pooled estimate is stable at any replicate count. Set to 0 to disable the
         fallback and always use survivor correlations. Defaults to 7.
+    residual_fewpep_correction (bool): Protein-level variance inflation for proteins with at most three surviving
+        peptides. Defaults to None, which resolves to True, except in PTM mode (perform_ptm_mapping or ptm_fragment_selection).
+    residual_t_reference (bool): For small designs (n_total <= residual_deff_smalln_total), read the protein p-value
+        from a t distribution with empirical-Bayes degrees of freedom. Defaults to True.
+    residual_mixture_correction (bool): Fit a two-group mixture on the per-protein cross-peptide residual correlation and
+        give a clearly separated, strongly correlated group its own design effect. Defaults to False.
     residual_decorr_corr_mode (str): Budget for how many samples the sibling-correlation
         estimate may use. "cap" (default) keeps at most residual_decorr_corr_cap
         columns from EACH condition, chosen deterministically and evenly spaced so
@@ -345,6 +354,12 @@ def run_pipeline(input_file: str,
     aqvariables.set_residual_deff_correction(residual_deff_correction)
     aqvariables.set_residual_deff_gate_tolerance(residual_deff_gate_tolerance)
     aqvariables.set_residual_deff_smalln_total(residual_deff_smalln_total)
+    if residual_fewpep_correction is None:
+        residual_fewpep_correction = not (perform_ptm_mapping or ptm_fragment_selection)
+        if not residual_fewpep_correction:
+            LOGGER.info("PTM mode: few-peptide correction off by default (residual_fewpep_correction=False)")
+    aqvariables.set_residual_protein_adjustments(residual_fewpep_correction, residual_t_reference,
+                                                 residual_mixture_correction)
     aqvariables.set_residual_decorr_corr_mode(residual_decorr_corr_mode)
     aqvariables.set_residual_decorr_corr_cap(residual_decorr_corr_cap)
     aqvariables.set_max_peptides_per_protein(max_peptides_per_protein)

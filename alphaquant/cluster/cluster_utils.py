@@ -41,6 +41,22 @@ def node_is_excluded_from_aggregation(node):
     )
 
 
+def apply_protein_adjustments(protnode, z_normed):
+    """Apply the protein-level variance factor and t reference to a z-value."""
+    vif = getattr(protnode, "protein_vif", 1.0)
+    if vif > 1.0:
+        z_normed = z_normed / np.sqrt(vif)
+    tail = getattr(protnode, "protein_tail", None)
+    if tail is not None:
+        import scipy.stats
+        df = max(tail[1], 2.5)
+        p_t = 2.0 * scipy.stats.t.sf(abs(z_normed) * np.sqrt(df / (df - 2.0)), df)
+        p_t = max(p_t, 2.0 * scipy.stats.norm.sf(abs(z_normed)))
+        if p_t > 0:
+            z_normed = float(np.sign(z_normed) * scipy.stats.norm.isf(p_t / 2.0))
+    return z_normed
+
+
 def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filtering=False, aggregation_mode=DEFAULT_AGGREGATION_MODE):
     """Aggregates differential-expression statistics from child nodes to a parent node.
 
@@ -151,6 +167,9 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
                 effective_mode = "median_z"
 
     z_normed = combine_zvalues(zvals, rho=rho, mode=effective_mode)
+
+    if node.type == "gene":
+        z_normed = apply_protein_adjustments(node, z_normed)
 
     p_val = transform_znormed_to_pval(z_normed)
     p_val = set_bounds_for_p_if_too_extreme(p_val)
