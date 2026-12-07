@@ -93,10 +93,15 @@ def analyze_condpair(*,runconfig, condpair):
     normed_c1 = aqbg.ConditionBackgrounds(df_c1_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=split_backgrounds_if_possible)
     normed_c2 = aqbg.ConditionBackgrounds(df_c2_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=split_backgrounds_if_possible)
 
+    clust_c1, clust_c2, clust_bgpair2diffDist = get_clustering_backgrounds(
+        normed_c1, normed_c2, df_c1_normed, df_c2_normed, p2z, ion2varscore)
+
     ions_to_check = normed_c1.ion2nonNanvals.keys() & normed_c2.ion2nonNanvals.keys()
     ions_to_check = sorted(ions_to_check)
 
     bgpair2diffDist = {}
+    if clust_bgpair2diffDist is None:
+        clust_bgpair2diffDist = bgpair2diffDist
     deedpair2doublediffdist = {}
     count_ions=0
     all_diffions = []
@@ -132,11 +137,11 @@ def analyze_condpair(*,runconfig, condpair):
 
 
 
-        clustered_prot_node = aqclust.get_scored_clusterselected_ions(prot, ions, normed_c1, normed_c2, bgpair2diffDist, p2z, deedpair2doublediffdist,
+        clustered_prot_node = aqclust.get_scored_clusterselected_ions(prot, ions, clust_c1, clust_c2, clust_bgpair2diffDist, p2z, deedpair2doublediffdist,
                                                                         pval_threshold_basis = runconfig.cluster_threshold_pval, fcfc_threshold = runconfig.cluster_threshold_fcfc,
                                                                         take_median_ion=runconfig.take_median_ion, fcdiff_cutoff_clustermerge= runconfig.fcdiff_cutoff_clustermerge,
                                                                         aggregation_mode=runconfig.aggregation_mode,
-                                                                        cluster_threshold_ion_type=getattr(runconfig, "cluster_threshold_ion_type", 0.01))
+                                                                        level2pvalthresh=getattr(runconfig, "cluster_thresholds_per_level", None))
         protnodes.append(clustered_prot_node)
 
         if count_prots%100==0:
@@ -209,6 +214,15 @@ def analyze_condpair(*,runconfig, condpair):
     LOGGER.info(f"condition pair {condpair} finished!")
 
     return res_df, pep_df
+
+def get_clustering_backgrounds(normed_c1, normed_c2, df_c1_normed, df_c2_normed, p2z, ion2varscore):
+    """Return the condition backgrounds for the FCFC clustering."""
+    if not (normed_c1.is_split or normed_c2.is_split):
+        return normed_c1, normed_c2, None
+    clust_c1 = aqbg.ConditionBackgrounds(df_c1_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=False)
+    clust_c2 = aqbg.ConditionBackgrounds(df_c2_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=False)
+    return clust_c1, clust_c2, {}
+
 
 def _compute_pooled_ion_variance(df_c1_normed, df_c2_normed, ion_index):
     """Compute pooled within-condition variance for each ion.

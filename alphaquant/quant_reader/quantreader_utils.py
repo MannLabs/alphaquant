@@ -21,7 +21,10 @@ def filter_input(filter_dict, input):
             )
 
         if comparator == "==":
-            input = input[input[param] == value]
+            input = input[_equals(input[param], value)]
+            continue
+        if comparator == "!=":
+            input = input[~_equals(input[param], value)]
             continue
         with contextlib.suppress(Exception):
             input = input.astype({f"{param}": "float"})
@@ -38,10 +41,18 @@ def filter_input(filter_dict, input):
         if comparator == "<=":
             input = input[input[param].astype(type(value)) <= value]
 
-        if comparator == "!=":
-            input = input[input[param].astype(type(value)) != value]
-
     return input
+
+
+def _equals(series, value):
+    """Compare a series with a value, robust to mixed column types."""
+    if isinstance(value, bool) or str(value).strip().lower() in ("true", "false"):
+        target = str(value).strip().lower()
+        return series.map(lambda v: str(v).strip().lower()) == target
+    numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    if pd.notna(numeric_value):
+        return pd.to_numeric(series, errors="coerce") == numeric_value
+    return series.astype(str).str.strip() == str(value).strip()
 
 
 def read_file(file_path, decimal=".", usecols=None, chunksize=None, sep=None):
