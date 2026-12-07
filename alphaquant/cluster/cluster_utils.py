@@ -97,8 +97,9 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
 
     Side effects:
         Sets node.z_val, node.p_val, node.fc, node.cv, node.min_intensity,
-        node.total_intensity, node.min_reps, node.fraction_consistent, and
-        optionally node.ml_score based on aggregated child values.
+        node.min_reps, node.fraction_consistent, and optionally node.ml_score
+        based on aggregated child values. node.total_intensity is not touched here:
+        it is the sum over all ions, set once by assign_total_intensity_from_all_ions.
     """
     if only_use_mainclust:
         childs = [
@@ -132,10 +133,8 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
     fcs =  get_feature_numpy_array_from_nodes(nodes=childs_zfiltered, feature_name="fc")
     cvs = get_feature_numpy_array_from_nodes(nodes=childs, feature_name="cv")
     min_intensities = get_feature_numpy_array_from_nodes(nodes = childs, feature_name = "min_intensity")
-    total_intensities = get_feature_numpy_array_from_nodes(nodes = childs, feature_name = "total_intensity")
 
     min_intensity = np.median(min_intensities)
-    total_intensity = np.sum(total_intensities)
     min_reps_childs = get_feature_numpy_array_from_nodes(nodes = childs, feature_name = "min_reps")
     min_reps = np.median(min_reps_childs)
     if np.isnan(min_intensity) or np.isnan(min_reps):
@@ -182,7 +181,6 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
     node.fraction_consistent = fraction_consistent
     node.cv = min(cvs)
     node.min_intensity = min_intensity
-    node.total_intensity = total_intensity
     node.min_reps = min_reps
     node.missingval = False
 
@@ -631,6 +629,14 @@ def get_total_intensity_if_ms2_ion(leaf, original_intensities_c1, original_inten
         return 0
     else:
         return np.mean([sum(original_intensities_c1)/len(original_intensities_c1), sum(original_intensities_c2)/len(original_intensities_c2)])
+
+
+def assign_total_intensity_from_all_ions(root_node):
+    """Set the total intensity of every inner node to the sum over all its ions."""
+    for node in anytree.PostOrderIter(root_node):
+        if node.is_leaf:
+            continue
+        node.total_intensity = float(np.sum([child.total_intensity for child in node.children]))
 
 
 def get_fcs_of_leaf(log2intensities_c1, log2intensity_c2):

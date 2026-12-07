@@ -193,6 +193,7 @@ def cluster_along_specified_levels(root_node, ionname2diffion, normed_c1, normed
     """
     #typefilter object specifies filtering and clustering of the nodes
     aqcluster_utils.assign_properties_to_base_ions(root_node, ionname2diffion, normed_c1, normed_c2)
+    aqcluster_utils.assign_total_intensity_from_all_ions(root_node)
 
     for level_nodes in  aqcluster_utils.iterate_through_tree_levels_bottom_to_top(root_node):
         nodetypes_at_level = list(set([node.type for node in level_nodes]))

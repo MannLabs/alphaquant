@@ -335,6 +335,39 @@ def test_aggregate_node_properties_ignores_residual_decorrelation_exclusions():
     assert root.min_reps == 3.0
 
 
+def _intensity_tree():
+    gene = anytree.Node("gene", type="gene", is_included=True, cluster=0)
+    pep_main = anytree.Node("pep_main", parent=gene, type="seq", is_included=True, cluster=0)
+    pep_side = anytree.Node("pep_side", parent=gene, type="seq", is_included=True, cluster=1)
+    leaves = {}
+    for name, parent, z, intensity, extra in [
+            ("f1", pep_main, 1.0, 10.0, {}),
+            ("f2", pep_main, 50.0, 30.0, {"exclude_residual_decorrelation": True}),
+            ("f3", pep_main, 3.0, 20.0, {}),
+            ("s1", pep_side, 2.0, 5.0, {}),
+            ("s2", pep_side, 2.0, 7.0, {"is_included": False})]:
+        attrs = dict(type="base", is_included=True, cluster=0, z_val=z, fc=z, cv=0.2,
+                     min_intensity=intensity, total_intensity=intensity, min_reps=3, fraction_consistent=1.0)
+        attrs.update(extra)
+        leaves[name] = anytree.Node(name, parent=parent, **attrs)
+    return gene, pep_main, pep_side, leaves
+
+
+def test_total_intensity_sums_all_ions_regardless_of_filtering():
+    gene, pep_main, pep_side, _ = _intensity_tree()
+    aq_clust_clusterutils.assign_total_intensity_from_all_ions(gene)
+    assert pep_main.total_intensity == 60.0
+    assert pep_side.total_intensity == 12.0
+    assert gene.total_intensity == 72.0
+
+    for node in (pep_main, pep_side, gene):
+        aq_clust_clusterutils.aggregate_node_properties(node, only_use_mainclust=True, peptide_outlier_filtering=False)
+    assert pep_main.fc == 2.0
+    assert pep_main.total_intensity == 60.0
+    assert pep_side.total_intensity == 12.0
+    assert gene.total_intensity == 72.0
+
+
 def test_apply_ptm_fragment_selection_after_residual_decorrelation():
     root = anytree.Node("protein", type="gene")
     frgion = anytree.Node(
