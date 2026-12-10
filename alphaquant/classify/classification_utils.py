@@ -65,7 +65,7 @@ def get_param2val(node):
     return param2val
 
 def get_dataframe(all_nodes,ion2param2val, all_headers):
-    all_headers = list(all_headers)
+    all_headers = sorted(all_headers)
     rows = [[ion2param2val.get(node.name).get(header, np.nan) for header in all_headers] for node in all_nodes]
     df = pd.DataFrame(rows, columns = all_headers)
     return df
