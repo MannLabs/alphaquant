@@ -142,7 +142,7 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
 
     fraction_consistent = sum([x.fraction_consistent/len(node.children) for x in childs if x.cluster ==0])
 
-    rho = getattr(node, 'icc_correction', 0.0)
+    rho = effective_icc(node, childs_zfiltered)
     if node.type not in _DEPENDENT_NODE_TYPES:
         effective_mode = DEFAULT_AGGREGATION_MODE
     elif isinstance(aggregation_mode, dict):
@@ -465,6 +465,20 @@ def _combine_summed_z(zvals):
     and always treats child z-values as independent.
     """
     return sum_and_re_scale_zvalues(zvals, rho=0.0)
+
+
+def effective_icc(node, childs):
+    """Return the design-effect correlation of node over the aggregated children."""
+    rho_raw = getattr(node, "icc_rho_raw", None)
+    if rho_raw is None:
+        return getattr(node, "icc_correction", 0.0) or 0.0
+    n = len(childs)
+    if n < 2:
+        return 0.0
+    rho_surv = getattr(node, "icc_rho_survivor", rho_raw)
+    n_s = sum(1 for c in childs if getattr(c, "residual_well_measured", False))
+    pairs, pairs_s = n * (n - 1), n_s * (n_s - 1)
+    return (pairs_s * rho_surv + (pairs - pairs_s) * rho_raw) / pairs
 
 
 def sum_and_re_scale_zvalues(zvals, rho=0.0):

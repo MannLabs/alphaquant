@@ -19,9 +19,12 @@ MEDIAN_ON_COLLAPSE = True
 
 RESIDUAL_DEFF_CORRECTION = True
 
-RESIDUAL_DEFF_SMALLN_TOTAL = 7
+RESIDUAL_DEFF_SMALLN_TOTAL = 8
 # deff gate threshold, deliberately independent of the pruning tolerance
 RESIDUAL_DEFF_GATE_TOLERANCE = 0.05
+
+RESIDUAL_MISSING_VALUES = "pairwise"
+RESIDUAL_PAIRWISE_MIN_OVERLAP = 6
 
 RESIDUAL_FEWPEP_CORRECTION = True
 RESIDUAL_FEWPEP_MAXPEP = 3
@@ -102,6 +105,14 @@ def set_residual_protein_adjustments(fewpep_correction, t_reference, mixture_cor
 def set_residual_deff_smalln_total(residual_deff_smalln_total):
     global RESIDUAL_DEFF_SMALLN_TOTAL
     RESIDUAL_DEFF_SMALLN_TOTAL = int(residual_deff_smalln_total) if residual_deff_smalln_total else 0
+
+
+def set_residual_missing_values(residual_missing_values):
+    global RESIDUAL_MISSING_VALUES
+    if residual_missing_values not in ("complete_case", "pairwise"):
+        raise ValueError(f"residual_missing_values must be 'complete_case' or 'pairwise', "
+                         f"got {residual_missing_values!r}")
+    RESIDUAL_MISSING_VALUES = residual_missing_values
 
 
 def set_residual_decorr_corr_mode(residual_decorr_corr_mode):

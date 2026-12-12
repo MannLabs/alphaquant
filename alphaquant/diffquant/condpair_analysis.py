@@ -68,7 +68,7 @@ def analyze_condpair(*,runconfig, condpair):
 
     df_c1_normed, df_c2_normed = aqnorm.normalize_if_specified(df_c1 = df_c1, df_c2 = df_c2, c1_samples = c1_samples, c2_samples = c2_samples, normalize_within_conds = runconfig.normalize, normalize_between_conds = runconfig.normalize,
     runtime_plots = runconfig.runtime_plots, protein_subset_for_normalization_file=runconfig.protein_subset_for_normalization_file, pep2prot = pep2prot,
-    median_normalization = getattr(runconfig, 'median_normalization', False))#, "./test_data/normed_intensities.tsv")
+    median_normalization = getattr(runconfig, 'normalization', "median") == "median")#, "./test_data/normed_intensities.tsv")
 
     summarization_nodes = getattr(runconfig, 'summarization_nodes', [])
     if summarization_nodes:
@@ -340,6 +340,11 @@ def get_per_condition_dataframes(samples_c1, samples_c2, unnormed_df, min_valid_
     if min_samples<2:
         raise Exception(f"condpair has not enough samples: c1:{len(samples_c1)} c2: {len(samples_c2)}, skipping")
 
+    if isinstance(min_valid_values, str) and min_valid_values == "auto":
+        min_valid_values = get_auto_min_valid_values(samples_c1, samples_c2)
+        LOGGER.info(f"min_valid_values='auto': requiring {min_valid_values} valid values per condition "
+                    f"(capped at the condition size; c1: {len(samples_c1)}, c2: {len(samples_c2)} samples)")
+
     if valid_values_filter_mode == "either":
         min_valid_values = np.min([get_min_valid_values_for_cond(samples_c1, min_valid_values), get_min_valid_values_for_cond(samples_c2, min_valid_values)])
         passes_min_valid_values_c1 = unnormed_df.loc[:, samples_c1].notna().sum(axis=1) >= min_valid_values
@@ -367,6 +372,12 @@ def get_per_condition_dataframes(samples_c1, samples_c2, unnormed_df, min_valid_
         raise Exception(f"condpair has not enough data for processing c1: {len(df_c1.index)} c2: {len(df_c2.index)}, skipping")
 
     return df_c1, df_c2
+
+def get_auto_min_valid_values(samples_c1, samples_c2):
+    """Return two thirds of the sample count of the larger condition, rounded up (at least 2)."""
+    n_max = max(len(samples_c1), len(samples_c2))
+    return max(2, -(-2 * n_max // 3))
+
 
 def get_min_valid_values_for_cond(c_samples, min_valid_values):
     if min_valid_values is None: #in the case of None, no nans will be allowed

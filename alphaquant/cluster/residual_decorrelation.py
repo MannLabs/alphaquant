@@ -118,6 +118,7 @@ class ParentPrecompute:
     C:                (n × n) Pearson correlation matrix; diagonal is NaN
     remove_order:     greedy removal sequence (indices into child_nodes)
     max_r_trajectory: max pairwise r after removing k children (length n)
+    overlap:          (n × n) shared sample counts (pairwise mode only)
     """
 
     parent_node: anytree.Node
@@ -125,6 +126,7 @@ class ParentPrecompute:
     C: np.ndarray
     remove_order: np.ndarray
     max_r_trajectory: np.ndarray
+    overlap: np.ndarray | None = None
 
     def survivors_at(self, cutoff: float, min_keep: int) -> np.ndarray:
         """Return a boolean mask of children that survive at ``cutoff``.
@@ -188,7 +190,29 @@ def _node_matches_level(node, level: str) -> bool:
     return node.type == level
 
 
-def _build_parent(parent_node, child_nodes, mat):
+def _pairwise_corr(mat, min_overlap):
+    """Return pairwise-complete Pearson correlations and overlap counts of the rows of mat."""
+    X = np.asarray(mat, dtype=np.float64)
+    V = np.isfinite(X).astype(np.float64)
+    X0 = np.where(V > 0, X, 0.0)
+    N = V @ V.T
+    S = X0 @ V.T
+    Q = (X0 * X0) @ V.T
+    P = X0 @ X0.T
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cov = P - S * S.T / N
+        var_i = Q - S * S / N
+        var_j = var_i.T
+        C = cov / np.sqrt(var_i * var_j)
+    const = (var_i <= 1e-10 * Q) | (var_j <= 1e-10 * Q.T)
+    C = np.where(const, 0.0, C)
+    C = np.clip(C, -1.0, 1.0)
+    C[N < min_overlap] = np.nan
+    np.fill_diagonal(C, np.nan)
+    return C, N.astype(np.int64)
+
+
+def _build_parent(parent_node, child_nodes, mat, min_overlap=None):
     """Build a ParentPrecompute by greedily computing the removal order.
 
     At each step the child with the highest mean pairwise correlation to the
@@ -199,13 +223,19 @@ def _build_parent(parent_node, child_nodes, mat):
     if mat.shape[0] < 2:
         return None
 
-    # compute full Pearson correlation matrix across children's residual vectors
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", r"invalid value encountered")
-        C = np.corrcoef(mat)
-    # constant rows produce NaN correlations; replace with 0 so they don't distort means
-    if not np.all(np.isfinite(C)):
-        C = np.nan_to_num(C, nan=0.0, posinf=1.0, neginf=-1.0)
+    overlap = None
+    if min_overlap is not None and np.isnan(mat).any():
+        C, overlap = _pairwise_corr(mat, min_overlap)
+    else:
+        # compute full Pearson correlation matrix across children's residual vectors
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", r"invalid value encountered")
+            C = np.corrcoef(mat)
+        # constant rows produce NaN correlations; replace with 0 so they don't distort means
+        if not np.all(np.isfinite(C)):
+            C = np.nan_to_num(C, nan=0.0, posinf=1.0, neginf=-1.0)
+        if min_overlap is not None:
+            overlap = np.full(C.shape, mat.shape[1], dtype=np.int64)
     C = C.copy()
     # NaN on diagonal so nanmean excludes self-correlation when averaging rows
     np.fill_diagonal(C, np.nan)
@@ -262,6 +292,7 @@ def _build_parent(parent_node, child_nodes, mat):
         C=C.astype(np.float64),
         remove_order=np.asarray(remove_order, dtype=np.int64),
         max_r_trajectory=traj,
+        overlap=overlap,
     )
 
 
@@ -319,6 +350,84 @@ def _cross_parent_shuffle_null(mats: list[np.ndarray], rng: np.random.Generator)
     return np.concatenate(out).astype(np.float64, copy=False)
 
 
+def _cross_parent_shuffle_null_pairwise(mats: list[np.ndarray], rng: np.random.Generator,
+                                        min_overlap: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return null r values and overlap counts of a cross-parent shuffle with missing values."""
+    if not mats:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    sizes = [m.shape[0] for m in mats]
+    pool = np.vstack(mats)
+    pool = pool[rng.permutation(pool.shape[0])]
+    rs, ns = [], []
+    idx = 0
+    for size in sizes:
+        chunk = pool[idx:idx + size]
+        idx += size
+        if size < 2:
+            continue
+        C, N = _pairwise_corr(chunk, min_overlap)
+        iu = np.triu_indices(size, k=1)
+        r, n = C[iu], N[iu]
+        ok = np.isfinite(r)
+        if ok.any():
+            rs.append(r[ok])
+            ns.append(n[ok])
+    if not rs:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    return np.concatenate(rs).astype(np.float64), np.concatenate(ns).astype(np.int64)
+
+
+def _null_mean_by_overlap(null_r: np.ndarray, null_n: np.ndarray, min_pairs: int = 20):
+    """Return a function mapping overlap counts to the null mean r at that overlap."""
+    overall = float(np.mean(null_r)) if null_r.size else 0.0
+    keys, means = [], []
+    for n in np.unique(null_n):
+        sel = null_n == n
+        if sel.sum() >= min_pairs:
+            keys.append(int(n))
+            means.append(float(np.mean(null_r[sel])))
+    keys = np.asarray(keys, dtype=np.int64)
+    means = np.asarray(means, dtype=np.float64)
+
+    def null_mean_of(overlap):
+        overlap = np.asarray(overlap)
+        if keys.size == 0:
+            return np.full(overlap.shape, overall, dtype=np.float64)
+        nearest = np.abs(overlap[..., None] - keys).argmin(axis=-1)
+        return means[nearest]
+
+    return null_mean_of
+
+
+def _sibling_overlaps(parents: list[ParentPrecompute]) -> np.ndarray:
+    """Overlap counts of all known sibling pairs before pruning."""
+    out = []
+    for pp in parents:
+        if pp.overlap is None:
+            continue
+        iu = np.triu_indices(pp.C.shape[0], k=1)
+        ok = np.isfinite(pp.C[iu])
+        out.append(pp.overlap[iu][ok])
+    if not out:
+        return np.empty(0, dtype=np.int64)
+    return np.concatenate(out)
+
+
+def _null_weights_matching_overlap(null_n: np.ndarray, sib_n: np.ndarray):
+    """Return weights giving the null pairs the overlap distribution of the sibling pairs."""
+    if null_n.size == 0 or sib_n.size == 0:
+        return None
+    null_vals, null_counts = np.unique(null_n, return_counts=True)
+    sib_vals, sib_counts = np.unique(sib_n, return_counts=True)
+    p_sib = dict(zip(sib_vals.tolist(), (sib_counts / sib_counts.sum()).tolist()))
+    p_null = null_counts / null_counts.sum()
+    ratio = np.array([p_sib.get(int(v), 0.0) / p for v, p in zip(null_vals, p_null)])
+    w = ratio[np.searchsorted(null_vals, null_n)]
+    if not np.any(w > 0):
+        return None
+    return w
+
+
 def _aggregate_pair_rs(parents: list[ParentPrecompute], cutoff: float, min_keep: int) -> np.ndarray:
     chunks = []
     for pp in parents:
@@ -331,12 +440,14 @@ def _aggregate_pair_rs(parents: list[ParentPrecompute], cutoff: float, min_keep:
     return np.concatenate(chunks)
 
 
-def _excess_cdf_distance(corrected: np.ndarray, null_sorted: np.ndarray) -> float:
+def _excess_cdf_distance(corrected: np.ndarray, null_sorted: np.ndarray,
+                         null_weights: np.ndarray | None = None) -> float:
     """One-sided excess CDF distance between corrected and null distributions.
 
     Returns max over r of ``F_null(r) − F_corrected(r)``, clipped to 0 from
     below.  A value of 0 means the corrected distribution is nowhere above the
-    null; higher values indicate residual excess correlation.
+    null; higher values indicate residual excess correlation. ``null_weights``
+    gives a weighted null CDF.
     """
     if corrected.size == 0 or null_sorted.size == 0:
         return 0.0
@@ -345,7 +456,11 @@ def _excess_cdf_distance(corrected: np.ndarray, null_sorted: np.ndarray) -> floa
     grid = np.unique(np.concatenate([corr_sorted, null_sorted]))
     # searchsorted with side="right" gives F(r) = P(X ≤ r) at each grid point
     f_corr = np.searchsorted(corr_sorted, grid, side="right") / corr_sorted.size
-    f_null = np.searchsorted(null_sorted, grid, side="right") / null_sorted.size
+    if null_weights is None:
+        f_null = np.searchsorted(null_sorted, grid, side="right") / null_sorted.size
+    else:
+        cum_w = np.concatenate([[0.0], np.cumsum(null_weights)])
+        f_null = cum_w[np.searchsorted(null_sorted, grid, side="right")] / cum_w[-1]
     # one-sided: only penalise when the corrected distribution exceeds the null
     # (F_null > F_corr means more mass above r in corrected than null → excess correlation)
     return float(np.max(np.maximum(f_null - f_corr, 0.0)))
@@ -359,6 +474,7 @@ def run_level_sweep(
     tolerance: float = DEFAULT_TOLERANCE,
     min_keep: int = DEFAULT_MIN_KEEP,
     level: tuple[str, str] = ("", ""),
+    null_weights: np.ndarray | None = None,
 ):
     """Sweep correlation cutoffs and return the mildest one within tolerance.
 
@@ -376,6 +492,7 @@ def run_level_sweep(
     tolerance:   maximum allowed excess CDF distance D after pruning
     min_keep:    minimum children to retain per parent regardless of cutoff
     level:       (parent_level, child_level) label stored in the result
+    null_weights: optional weights aligned with ``null_sorted``
 
     Returns
     -------
@@ -383,7 +500,7 @@ def run_level_sweep(
     """
     # measure baseline excess distance with no pruning (cutoff = 1.0 keeps everyone)
     baseline = _aggregate_pair_rs(parents, 1.0, min_keep)
-    d_before = _excess_cdf_distance(baseline, null_sorted)
+    d_before = _excess_cdf_distance(baseline, null_sorted, null_weights)
 
     chosen = None
     trace = []
@@ -400,7 +517,7 @@ def run_level_sweep(
             if alive.sum() >= 2:
                 chunks.append(_pair_rs_from_C(pp.C, alive))
         corrected = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float64)
-        d = _excess_cdf_distance(corrected, null_sorted)
+        d = _excess_cdf_distance(corrected, null_sorted, null_weights)
         trace.append((cutoff, d, dropped, touched))
         # take the first (loosest) cutoff that already satisfies the tolerance —
         # prefer dropping as few children as possible
@@ -520,7 +637,8 @@ def attach_lm_residuals(protnodes, df_c1_normed, df_c2_normed, min_n_per_cond=2)
                 node.residuals = None if np.all(np.isnan(mean_vec)) else mean_vec
 
 
-def _collect_level_parents(protnodes, parent_level, child_level):
+def _collect_level_parents(protnodes, parent_level, child_level, min_overlap=None):
+    """Return the parents of one level pair with the children usable for correlations."""
     parents = []
     for protnode in protnodes:
         for node in PreOrderIter(protnode):
@@ -532,11 +650,14 @@ def _collect_level_parents(protnodes, parent_level, child_level):
                 if not _node_matches_level(child, child_level):
                     continue
                 v = getattr(child, "residuals", None)
-                # skip children without residuals or with any NaN sample —
-                # NaN entries would propagate into the correlation matrix
                 if v is None or not isinstance(v, np.ndarray):
                     continue
-                if np.any(np.isnan(v)):
+                if min_overlap is None:
+                    # skip children with any NaN sample —
+                    # NaN entries would propagate into the correlation matrix
+                    if np.any(np.isnan(v)):
+                        continue
+                elif int(np.isfinite(v).sum()) < min_overlap:
                     continue
                 child_nodes.append(child)
                 vecs.append(v)
@@ -544,10 +665,84 @@ def _collect_level_parents(protnodes, parent_level, child_level):
             if len(vecs) < 2:
                 continue
             mat = np.vstack(vecs)
-            pp = _build_parent(node, child_nodes, mat)
+            pp = _build_parent(node, child_nodes, mat, min_overlap=min_overlap)
             if pp is not None:
                 parents.append(pp)
     return parents
+
+
+def _residual_n_cols(protnodes):
+    """Return the number of samples in the residual vectors."""
+    for protnode in protnodes:
+        for node in PreOrderIter(protnode):
+            v = getattr(node, "residuals", None)
+            if isinstance(v, np.ndarray):
+                return int(v.size)
+    return 0
+
+
+def _n_valid(node):
+    v = getattr(node, "residuals", None)
+    return int(np.isfinite(v).sum()) if isinstance(v, np.ndarray) else 0
+
+
+def _level_children_have_missing(protnodes, parent_level, child_level):
+    """Return True if any child at this level has a missing residual value."""
+    for protnode in protnodes:
+        for node in PreOrderIter(protnode):
+            if not _node_matches_level(node, parent_level):
+                continue
+            for child in node.children:
+                if not _node_matches_level(child, child_level):
+                    continue
+                v = getattr(child, "residuals", None)
+                if isinstance(v, np.ndarray) and np.isnan(v).any():
+                    return True
+    return False
+
+
+def _assign_pairwise_deff(protnodes, parents, cutoff, min_keep, null_mean_of, smalln,
+                          parent_level="gene", child_level="seq"):
+    """Set the survivor and raw design-effect correlations of every parent at this level."""
+    for protnode in protnodes:
+        for node in PreOrderIter(protnode):
+            if not _node_matches_level(node, parent_level):
+                continue
+            for child in node.children:
+                if _node_matches_level(child, child_level):
+                    child.residual_well_measured = _n_valid(child) > smalln
+
+    raw_means, surv_means = [], []
+    for pp in parents:
+        n = pp.C.shape[0]
+        overlap = pp.overlap if pp.overlap is not None else np.full((n, n), _n_valid(pp.child_nodes[0]))
+        excess = pp.C - null_mean_of(overlap)
+        iu = np.triu_indices(n, k=1)
+        raw = excess[iu]
+        raw = raw[np.isfinite(raw)]
+        if raw.size:
+            raw_means.append(float(np.mean(raw)))
+        sel = pp.survivors_at(cutoff, min_keep) & np.array(
+            [bool(getattr(c, "residual_well_measured", False)) for c in pp.child_nodes])
+        if sel.sum() >= 2:
+            sub = excess[np.ix_(sel, sel)]
+            surv = sub[np.triu_indices(sub.shape[0], k=1)]
+            surv = surv[np.isfinite(surv)]
+            if surv.size:
+                surv_means.append(float(np.mean(surv)))
+    rho_raw = max(0.0, float(np.mean(raw_means))) if raw_means else 0.0
+    rho_surv = max(0.0, float(np.mean(surv_means))) if surv_means else rho_raw
+
+    for protnode in protnodes:
+        for node in PreOrderIter(protnode):
+            if _node_matches_level(node, parent_level):
+                node.icc_rho_survivor = rho_surv
+                node.icc_rho_raw = rho_raw
+    msg = (f"deff {parent_level}->{child_level} (pairwise missing values): survivor rho={rho_surv:.4f} "
+           f"(parents={len(surv_means)})  raw rho={rho_raw:.4f} (parents={len(raw_means)})")
+    LOGGER.info(msg)
+    print(msg, flush=True)
+    return rho_surv, rho_raw
 
 
 _N_LCA_CLASSES = 5
@@ -574,7 +769,7 @@ def _leaf_weights(node, only_use_mainclust=True):
         else:
             a = 1.0
     else:
-        rho = getattr(node, "icc_correction", 0.0) or 0.0
+        rho = aqcluster_utils.effective_icc(node, childs)
         a = 1.0 / np.sqrt(n * (1.0 + (n - 1) * rho))
     out = {}
     for child in childs:
@@ -592,15 +787,24 @@ def _protein_class_stats(protnode):
         return None
     R = np.vstack([l.residuals for l in leaves])
     R = np.where(np.isfinite(R), R, np.nan)
-    R = R - np.nanmean(R, axis=1, keepdims=True)
-    R = np.where(np.isfinite(R), R, 0.0)
-    norms = np.sqrt((R ** 2).sum(axis=1))
-    ok = norms > 0
-    if ok.sum() < 2:
-        return None
-    leaves = [l for l, k in zip(leaves, ok) if k]
-    Z = R[ok] / norms[ok, None]
-    C = Z @ Z.T
+    if aqvariables.RESIDUAL_MISSING_VALUES == "pairwise" and np.isnan(R).any():
+        Rc = R - np.nanmean(R, axis=1, keepdims=True)
+        ok = np.nansum(Rc ** 2, axis=1) > 0
+        if ok.sum() < 2:
+            return None
+        leaves = [l for l, k in zip(leaves, ok) if k]
+        min_overlap = max(2, min(aqvariables.RESIDUAL_PAIRWISE_MIN_OVERLAP, R.shape[1]))
+        C, _ = _pairwise_corr(R[ok], min_overlap)
+    else:
+        R = R - np.nanmean(R, axis=1, keepdims=True)
+        R = np.where(np.isfinite(R), R, 0.0)
+        norms = np.sqrt((R ** 2).sum(axis=1))
+        ok = norms > 0
+        if ok.sum() < 2:
+            return None
+        leaves = [l for l, k in zip(leaves, ok) if k]
+        Z = R[ok] / norms[ok, None]
+        C = Z @ Z.T
     anc = np.asarray([[id(l.path[d]) if d < len(l.path) else id(l) for d in range(1, 5)]
                       for l in leaves])
     lca = np.zeros(C.shape, dtype=int)
@@ -613,9 +817,10 @@ def _protein_class_stats(protnode):
     w = np.array([weights.get(l, 0.0) for l in leaves])
     ww = (w[:, None] * w[None, :])[iu]
     n_pep = len({l.path[1].name for l, wl in zip(leaves, w) if wl > 0 and len(l.path) > 1})
+    known = np.isfinite(r_pairs)
     return dict(sumw2=float(np.sum(w ** 2)),
-                sum_r=np.bincount(cls_pairs, weights=r_pairs, minlength=_N_LCA_CLASSES),
-                n_pairs=np.bincount(cls_pairs, minlength=_N_LCA_CLASSES),
+                sum_r=np.bincount(cls_pairs[known], weights=r_pairs[known], minlength=_N_LCA_CLASSES),
+                n_pairs=np.bincount(cls_pairs[known], minlength=_N_LCA_CLASSES),
                 wsum=2.0 * np.bincount(cls_pairs, weights=ww, minlength=_N_LCA_CLASSES),
                 n_pep=n_pep)
 
@@ -810,6 +1015,9 @@ def apply_residual_decorrelation(
             node.exclude_ptm_fragment_selection = False
             if aqvariables.RESIDUAL_DEFF_CORRECTION:
                 node.icc_correction = 0.0
+            for attr in ("icc_rho_survivor", "icc_rho_raw", "residual_well_measured"):
+                if hasattr(node, attr):
+                    delattr(node, attr)
 
     # step 1: compute within-condition residuals and attach them to every node
     attach_lm_residuals(protnodes, df_c1_normed, df_c2_normed)
@@ -817,15 +1025,34 @@ def apply_residual_decorrelation(
     rng = np.random.default_rng(null_seed)
     level_results = []
 
+    pairwise = aqvariables.RESIDUAL_MISSING_VALUES == "pairwise"
+    min_overlap = None
+    if pairwise:
+        min_overlap = max(2, min(aqvariables.RESIDUAL_PAIRWISE_MIN_OVERLAP,
+                                 _residual_n_cols(protnodes)))
+
     # step 2: run the sweep for each level pair independently
     for parent_level, child_level in LEVEL_PAIRS:
-        parents = _collect_level_parents(protnodes, parent_level, child_level)
+        parents = _collect_level_parents(protnodes, parent_level, child_level,
+                                         min_overlap=min_overlap)
         # build the null from the same residual matrices used for the real sweep
         mats = [
             np.vstack([child.residuals for child in pp.child_nodes])
             for pp in parents
         ]
-        null_sorted = np.sort(_cross_parent_shuffle_null(mats, rng))
+        matrices_missing = pairwise and any(np.isnan(m).any() for m in mats)
+        null_weights = None
+        if matrices_missing:
+            null_r, null_n = _cross_parent_shuffle_null_pairwise(mats, rng, min_overlap)
+            order = np.argsort(null_r, kind="stable")
+            null_sorted, null_n = null_r[order], null_n[order]
+            null_weights = _null_weights_matching_overlap(null_n, _sibling_overlaps(parents))
+            null_mean_of = _null_mean_by_overlap(null_sorted, null_n)
+        else:
+            null_sorted = np.sort(_cross_parent_shuffle_null(mats, rng))
+            _scalar_null_mean = float(np.mean(null_sorted)) if null_sorted.size else 0.0
+            null_mean_of = (lambda overlap, m=_scalar_null_mean:
+                            np.full(np.shape(overlap), m, dtype=np.float64))
         n_total = next((m.shape[1] for m in mats if getattr(m, "size", 0)), 0)
         sweep = run_level_sweep(
             parents,
@@ -834,6 +1061,7 @@ def apply_residual_decorrelation(
             tolerance=tolerance,
             min_keep=min_keep,
             level=(parent_level, child_level),
+            null_weights=null_weights,
         )
         level_results.append(sweep)
         msg = (
@@ -878,12 +1106,18 @@ def apply_residual_decorrelation(
         # reads ~0 while the correlation still leaks into the Stouffer sum: use raw rho instead.
         smalln = aqvariables.RESIDUAL_DEFF_SMALLN_TOTAL
         use_raw = bool(smalln) and n_total <= smalln
+        pairwise_deff = (pairwise and parent_level == "gene"
+                         and _level_children_have_missing(protnodes, parent_level, child_level))
         if aqvariables.RESIDUAL_DEFF_CORRECTION and parent_level == "gene":
             LOGGER.info("deff gate gene->seq: d_before=%.4f gate_tol=%.4f n_total=%d -> %s%s",
                         sweep.d_before, gate_tol, n_total,
                         "OPEN" if gate_open else "CLOSED (deff off)",
-                        " [raw small-n ICC]" if use_raw else "")
-        if aqvariables.RESIDUAL_DEFF_CORRECTION and parent_level == "gene" and gate_open:
+                        " [pairwise per-pair rho]" if pairwise_deff
+                        else (" [raw small-n ICC]" if use_raw else ""))
+        if aqvariables.RESIDUAL_DEFF_CORRECTION and parent_level == "gene" and gate_open and pairwise_deff:
+            _assign_pairwise_deff(protnodes, parents, sweep.cutoff, min_keep, null_mean_of,
+                                  smalln, parent_level, child_level)
+        elif aqvariables.RESIDUAL_DEFF_CORRECTION and parent_level == "gene" and gate_open:
             if use_raw:
                 # raw pooled ICC: mean pairwise correlation among ALL children (no pruning)
                 source_means = []
