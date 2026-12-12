@@ -208,7 +208,7 @@ def analyze_condpair(*,runconfig, condpair):
 
     protnodes_combined = protnodes + protnodes_missingval
     condpair_node = aqclust_utils.get_condpair_node(protnodes_combined, condpair)
-    condpair_node.fraction_missingval = len(prot2missingval_diffions.keys())/(len(prot2diffions.keys())+len(prot2missingval_diffions.keys()))
+    condpair_node.fraction_missingval = len(protnodes_missingval) / len(protnodes_combined)
     res_df, pep_df = write_out_tables(condpair_node, runconfig)
 
     LOGGER.info(f"condition pair {condpair} finished!")
