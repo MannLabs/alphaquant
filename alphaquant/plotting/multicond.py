@@ -21,7 +21,7 @@ def plot_proteoform_intensity_profiles(proteoform_df: pd.DataFrame):
     n_cols = int(np.ceil(np.sqrt(n_plots)))
     n_rows = int(np.ceil(n_plots / n_cols))
 
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 4 * n_rows))
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 4 * n_rows), squeeze=False)
     axes = axes.flatten()
 
     for ax, (protein, sub_df) in zip(axes, grouped):
