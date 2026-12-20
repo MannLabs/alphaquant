@@ -19,9 +19,23 @@ MEDIAN_ON_COLLAPSE = True
 
 RESIDUAL_DEFF_CORRECTION = True
 
-RESIDUAL_DEFF_SMALLN_TOTAL = 7
+RESIDUAL_DEFF_SMALLN_TOTAL = 8
 # deff gate threshold, deliberately independent of the pruning tolerance
 RESIDUAL_DEFF_GATE_TOLERANCE = 0.05
+
+RESIDUAL_MISSING_VALUES = "pairwise"
+RESIDUAL_PAIRWISE_MIN_OVERLAP = 6
+
+RESIDUAL_FEWPEP_CORRECTION = True
+RESIDUAL_FEWPEP_MAXPEP = 3
+RESIDUAL_T_REFERENCE = True
+RESIDUAL_MIXTURE_CORRECTION = False
+RESIDUAL_MIXTURE_MIN_PAIRS = 10
+RESIDUAL_MIXTURE_MIN_PROTEINS = 50
+RESIDUAL_MIXTURE_MIN_DBIC = 10.0
+RESIDUAL_MIXTURE_HIGH_MIN = 0.3
+RESIDUAL_MIXTURE_WEIGHT_MIN = 0.01
+RESIDUAL_MIXTURE_SEPARATION = 2.0
 
 RESIDUAL_DECORR_CORR_MODE = "cap"
 RESIDUAL_DECORR_CORR_CAP = 10
@@ -81,9 +95,24 @@ def set_residual_deff_gate_tolerance(residual_deff_gate_tolerance):
                                     else float(residual_deff_gate_tolerance))
 
 
+def set_residual_protein_adjustments(fewpep_correction, t_reference, mixture_correction):
+    global RESIDUAL_FEWPEP_CORRECTION, RESIDUAL_T_REFERENCE, RESIDUAL_MIXTURE_CORRECTION
+    RESIDUAL_FEWPEP_CORRECTION = bool(fewpep_correction)
+    RESIDUAL_T_REFERENCE = bool(t_reference)
+    RESIDUAL_MIXTURE_CORRECTION = bool(mixture_correction)
+
+
 def set_residual_deff_smalln_total(residual_deff_smalln_total):
     global RESIDUAL_DEFF_SMALLN_TOTAL
     RESIDUAL_DEFF_SMALLN_TOTAL = int(residual_deff_smalln_total) if residual_deff_smalln_total else 0
+
+
+def set_residual_missing_values(residual_missing_values):
+    global RESIDUAL_MISSING_VALUES
+    if residual_missing_values not in ("complete_case", "pairwise"):
+        raise ValueError(f"residual_missing_values must be 'complete_case' or 'pairwise', "
+                         f"got {residual_missing_values!r}")
+    RESIDUAL_MISSING_VALUES = residual_missing_values
 
 
 def set_residual_decorr_corr_mode(residual_decorr_corr_mode):
@@ -137,6 +166,25 @@ def get_icc_null_pval_threshold(node_type=None):
 def set_ptm_fragment_selection(is_ptm: bool):
     global PTM_FRAGMENT_SELECTION
     PTM_FRAGMENT_SELECTION = bool(is_ptm)
+
+_STRUCTURAL_ION_LEVELS = {"SEQ", "MOD", "CHARGE"}
+
+
+def get_ion_type_markers():
+    """Return the mapping ion type -> name marker of the active input config."""
+    if CONFIG_DICT is None:
+        return {}
+    ion_hierarchy = CONFIG_DICT.get("ion_hierarchy") or {}
+    markers = {}
+    for ion_type, spec in ion_hierarchy.items():
+        order = (spec or {}).get("order") or []
+        if not order or order[-1] in _STRUCTURAL_ION_LEVELS:
+            return {}
+        markers[ion_type] = order[-1]
+    if len(set(markers.values())) != len(markers):
+        return {}
+    return markers
+
 
 def set_input_config(input_type, config_dict):
     """Store the detected input type and its full config dict as module globals.

@@ -201,8 +201,9 @@ There is also a more global analysis, "Median Condition Analysis", where each co
 This allows direct comparability of each condition.""",
 
         'filtering_options': """Available filtering modes:
-- OR mode: ≥2 values in either condition (default)
-- AND mode: ≥2 values in both conditions
+- Automatic (default): valid values in both conditions, at least 2/3 of the larger condition
+- OR mode: set minimum in either condition
+- AND mode: set minimum in both conditions
 - Custom: Specify values per condition
 
 Note: Missing values are handled by AlphaQuant counting statistics.

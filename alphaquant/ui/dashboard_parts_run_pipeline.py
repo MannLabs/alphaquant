@@ -286,11 +286,12 @@ class RunPipeline(BaseWidget):
 		self.valid_values_filter_mode = pn.widgets.Select(
 			name='Filtering options for min. valid values:',
 			options=[
+				'automatic: 2/3 of the larger condition, in both conditions',
 				'min. valid values in condition1 OR condition2',
 				'min. valid values in condition1 AND condition2',
 				'set min. valid values per condition'
 			],
-			value='min. valid values in condition1 OR condition2',
+			value='automatic: 2/3 of the larger condition, in both conditions',
 			width=300,
 			description=gui_textfields.Descriptions.tooltips['filtering_options']
 		)
@@ -300,7 +301,8 @@ class RunPipeline(BaseWidget):
 			value=2,
 			start=0,
 			width=300,
-			description='Minimum number of valid values required in at least one of the conditions'
+			description='Minimum number of valid values required in at least one of the conditions',
+			visible=False
 		)
 
 		self.min_valid_values_AND = pn.widgets.IntInput(
@@ -1328,9 +1330,10 @@ class RunPipeline(BaseWidget):
 			self.min_valid_values_OR.visible = True
 		elif event.new == 'min. valid values in condition1 AND condition2':
 			self.min_valid_values_AND.visible = True
-		else:  # set min. valid values per condition
+		elif event.new == 'set min. valid values per condition':
 			self.min_valid_values_c1.visible = True
 			self.min_valid_values_c2.visible = True
+		# automatic mode: no number fields, the backend derives the threshold
 
 	def _update_console(self):
 		"""Update the console output widget with new log messages."""
@@ -1382,6 +1385,8 @@ class RunPipeline(BaseWidget):
 
 		print(f"Getting min_valid_values with UI filter_mode: {filter_mode}")
 
+		if filter_mode == 'automatic: 2/3 of the larger condition, in both conditions':
+			return "auto"
 		if filter_mode == 'min. valid values in condition1 OR condition2':
 			min_val = self.min_valid_values_OR.value
 			print(f"Using OR mode with value: {min_val}")
@@ -1403,12 +1408,13 @@ class RunPipeline(BaseWidget):
 
 		# Map UI options to backend values
 		mode_mapping = {
+			'automatic: 2/3 of the larger condition, in both conditions': 'both',
 			'min. valid values in condition1 OR condition2': 'either',
 			'min. valid values in condition1 AND condition2': 'both',
 			'set min. valid values per condition': 'per_condition'
 		}
 
-		backend_mode = mode_mapping.get(ui_mode, 'either')  # Default to 'either' if not found
+		backend_mode = mode_mapping.get(ui_mode, 'both')  # Default to 'both' (backend default) if not found
 		print(f"Translating UI filter mode '{ui_mode}' to backend mode '{backend_mode}'")
 		return backend_mode
 

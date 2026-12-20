@@ -86,7 +86,7 @@ class TableAnnotatorFilterer():
         self._add_fdr_counting_based_set()
 
     def _filter_num_peptides(self):
-        self.results_df[self.results_df["num_peptides"] >= self._min_num_peptides]
+        self.results_df = self.results_df[self.results_df["num_peptides"] >= self._min_num_peptides].copy()
 
     def _add_annotation_columns_if_applicable(self):
         if self._annotation_file is not None:

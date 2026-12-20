@@ -41,6 +41,22 @@ def node_is_excluded_from_aggregation(node):
     )
 
 
+def apply_protein_adjustments(protnode, z_normed):
+    """Apply the protein-level variance factor and t reference to a z-value."""
+    vif = getattr(protnode, "protein_vif", 1.0)
+    if vif > 1.0:
+        z_normed = z_normed / np.sqrt(vif)
+    tail = getattr(protnode, "protein_tail", None)
+    if tail is not None:
+        import scipy.stats
+        df = max(tail[1], 2.5)
+        p_t = 2.0 * scipy.stats.t.sf(abs(z_normed) * np.sqrt(df / (df - 2.0)), df)
+        p_t = max(p_t, 2.0 * scipy.stats.norm.sf(abs(z_normed)))
+        if p_t > 0:
+            z_normed = float(np.sign(z_normed) * scipy.stats.norm.isf(p_t / 2.0))
+    return z_normed
+
+
 def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filtering=False, aggregation_mode=DEFAULT_AGGREGATION_MODE):
     """Aggregates differential-expression statistics from child nodes to a parent node.
 
@@ -81,8 +97,9 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
 
     Side effects:
         Sets node.z_val, node.p_val, node.fc, node.cv, node.min_intensity,
-        node.total_intensity, node.min_reps, node.fraction_consistent, and
-        optionally node.ml_score based on aggregated child values.
+        node.min_reps, node.fraction_consistent, and optionally node.ml_score
+        based on aggregated child values. node.total_intensity is not touched here:
+        it is the sum over all ions, set once by assign_total_intensity_from_all_ions.
     """
     if only_use_mainclust:
         childs = [
@@ -116,10 +133,8 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
     fcs =  get_feature_numpy_array_from_nodes(nodes=childs_zfiltered, feature_name="fc")
     cvs = get_feature_numpy_array_from_nodes(nodes=childs, feature_name="cv")
     min_intensities = get_feature_numpy_array_from_nodes(nodes = childs, feature_name = "min_intensity")
-    total_intensities = get_feature_numpy_array_from_nodes(nodes = childs, feature_name = "total_intensity")
 
     min_intensity = np.median(min_intensities)
-    total_intensity = np.sum(total_intensities)
     min_reps_childs = get_feature_numpy_array_from_nodes(nodes = childs, feature_name = "min_reps")
     min_reps = np.median(min_reps_childs)
     if np.isnan(min_intensity) or np.isnan(min_reps):
@@ -127,7 +142,7 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
 
     fraction_consistent = sum([x.fraction_consistent/len(node.children) for x in childs if x.cluster ==0])
 
-    rho = getattr(node, 'icc_correction', 0.0)
+    rho = effective_icc(node, childs_zfiltered)
     if node.type not in _DEPENDENT_NODE_TYPES:
         effective_mode = DEFAULT_AGGREGATION_MODE
     elif isinstance(aggregation_mode, dict):
@@ -152,6 +167,9 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
 
     z_normed = combine_zvalues(zvals, rho=rho, mode=effective_mode)
 
+    if node.type == "gene":
+        z_normed = apply_protein_adjustments(node, z_normed)
+
     p_val = transform_znormed_to_pval(z_normed)
     p_val = set_bounds_for_p_if_too_extreme(p_val)
 
@@ -163,7 +181,6 @@ def aggregate_node_properties(node, only_use_mainclust, peptide_outlier_filterin
     node.fraction_consistent = fraction_consistent
     node.cv = min(cvs)
     node.min_intensity = min_intensity
-    node.total_intensity = total_intensity
     node.min_reps = min_reps
     node.missingval = False
 
@@ -450,6 +467,20 @@ def _combine_summed_z(zvals):
     return sum_and_re_scale_zvalues(zvals, rho=0.0)
 
 
+def effective_icc(node, childs):
+    """Return the design-effect correlation of node over the aggregated children."""
+    rho_raw = getattr(node, "icc_rho_raw", None)
+    if rho_raw is None:
+        return getattr(node, "icc_correction", 0.0) or 0.0
+    n = len(childs)
+    if n < 2:
+        return 0.0
+    rho_surv = getattr(node, "icc_rho_survivor", rho_raw)
+    n_s = sum(1 for c in childs if getattr(c, "residual_well_measured", False))
+    pairs, pairs_s = n * (n - 1), n_s * (n_s - 1)
+    return (pairs_s * rho_surv + (pairs - pairs_s) * rho_raw) / pairs
+
+
 def sum_and_re_scale_zvalues(zvals, rho=0.0):
     """Combines multiple z-values into a single aggregated z-value using Stouffer's method.
 
@@ -612,6 +643,14 @@ def get_total_intensity_if_ms2_ion(leaf, original_intensities_c1, original_inten
         return 0
     else:
         return np.mean([sum(original_intensities_c1)/len(original_intensities_c1), sum(original_intensities_c2)/len(original_intensities_c2)])
+
+
+def assign_total_intensity_from_all_ions(root_node):
+    """Set the total intensity of every inner node to the sum over all its ions."""
+    for node in anytree.PostOrderIter(root_node):
+        if node.is_leaf:
+            continue
+        node.total_intensity = float(np.sum([child.total_intensity for child in node.children]))
 
 
 def get_fcs_of_leaf(log2intensities_c1, log2intensity_c2):

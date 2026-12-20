@@ -53,18 +53,23 @@ def _re_order_depending_on_ml_score(protnode : anytree.Node, aggregation_mode="s
             if len(type_nodes)==0:
                 continue
             for type_node in type_nodes: #go through the nodes, re-order the children. Propagate the values from the newly ordered children to the type node
-                child_nodes = [
-                    x for x in type_node.children
-                    if x.is_included and not aqcluster_utils.node_is_excluded_from_aggregation(x)
-                ]
-                if len(child_nodes) == 0:
-                    continue
-                had_ml_score = all(hasattr(child, 'ml_score') for child in child_nodes)
-                if had_ml_score:
-                    clust2newclust = _get_clust2newclust(child_nodes)
-                    _re_assign_proteoform_stats(child_nodes, clust2newclust)
-                    _re_order_clusters_by_ml_score(child_nodes, clust2newclust)
+                if _reorder_children_by_ml_score(type_node):
                     aqcluster_utils.aggregate_node_properties(type_node,only_use_mainclust=True, peptide_outlier_filtering=False, aggregation_mode=aggregation_mode)
+
+
+def _reorder_children_by_ml_score(type_node: anytree.Node) -> bool:
+    """Renumber the clusters of the children of type_node by ML score, main cluster first."""
+    child_nodes = [
+        x for x in type_node.children
+        if x.is_included and not aqcluster_utils.node_is_excluded_from_aggregation(x)
+    ]
+    if len(child_nodes) == 0 or not all(hasattr(child, 'ml_score') for child in child_nodes):
+        return False
+    all_children = list(type_node.children)
+    clust2newclust = _extend_clust2newclust(_get_clust2newclust(child_nodes), all_children)
+    _re_assign_proteoform_stats(all_children, clust2newclust)
+    _re_order_clusters_by_ml_score(all_children, clust2newclust)
+    return True
 
 
 def _get_clust2newclust(nodes: list[anytree.Node]) -> dict[int, int]:
@@ -98,6 +103,18 @@ def _get_clust2newclust(nodes: list[anytree.Node]) -> dict[int, int]:
     clust2newclust = { clusters[x] :x for x in range(len(clusters))}
     return clust2newclust
 
+
+def _extend_clust2newclust(clust2newclust: dict[int, int], nodes: list[anytree.Node]) -> dict[int, int]:
+    """Assign new IDs to clusters that occur only among excluded children."""
+    extended = dict(clust2newclust)
+    unranked = sorted({node.cluster for node in nodes} - set(extended))
+    next_id = len(extended)
+    for cluster in unranked:
+        extended[cluster] = next_id
+        next_id += 1
+    return extended
+
+
 def _re_assign_proteoform_stats(nodes: list[anytree.Node], clust2newclust: dict[int, int]):
     """
     Reassign proteoform statistics when the main cluster changes.
@@ -113,11 +130,11 @@ def _re_assign_proteoform_stats(nodes: list[anytree.Node], clust2newclust: dict[
     Returns:
         None
     """
-    if nodes[0].level !="sequence":
+    if nodes[0].level != "seq":
         return
-    zero_cluster_has_changed = clust2newclust[0] != 0
-    if zero_cluster_has_changed:
-        _change_pformstats_from_old_to_new_cluster(nodes, 0, clust2newclust[0])
+    new_zero_cluster = next((old for old, new in clust2newclust.items() if new == 0), 0)
+    if new_zero_cluster != 0:
+        _change_pformstats_from_old_to_new_cluster(nodes, 0, new_zero_cluster)
 
 
 def _change_pformstats_from_old_to_new_cluster(nodes : list[anytree.Node], zero_cluster : int, new_zero_cluster : int):
@@ -137,11 +154,13 @@ def _change_pformstats_from_old_to_new_cluster(nodes : list[anytree.Node], zero_
     """
     nodes_zero = [node for node in nodes if node.cluster == zero_cluster]
     nodes_new_zero = [node for node in nodes if node.cluster == new_zero_cluster]
+    if not nodes_zero or not nodes_new_zero:
+        return
 
     proteoform_fcfc_old = nodes_zero[0].proteoform_fcfc
-    proteoform_pval_old = nodes_new_zero[0].proteoform_pval
+    proteoform_pval_old = nodes_zero[0].proteoform_pval
 
-    proteoform_fcfc_new = nodes_new_zero[0].proteoform_fcfc
+    proteoform_fcfc_new = -nodes_new_zero[0].proteoform_fcfc
     proteoform_pval_new = nodes_new_zero[0].proteoform_pval
 
     for node in nodes_zero:

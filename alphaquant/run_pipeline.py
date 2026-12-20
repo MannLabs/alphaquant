@@ -3,7 +3,7 @@ import re
 import pathlib
 import pandas as pd
 from itertools import combinations
-from typing import Optional, List, Tuple, Union
+from typing import Dict, Optional, List, Tuple, Union
 import pandas as pd
 
 import alphaquant.diffquant.diffutils as aq_diffquant_utils
@@ -19,6 +19,7 @@ import alphaquant.classify.ml_info_table as aq_ml_info_table
 import alphaquant.quant_reader.quant_reader_manager as abquantreader
 import alphaquant.tables.alphadia_reader as aq_table_alphadiareader
 import alphaquant.diffquant.condpair_analysis as aqcondpair
+import alphaquant.cluster.cluster_ions as aqclust_ions
 import alphaquant.multicond.median_condition_creation as aqmediancreation
 import alphaquant.multicond.median_condition_analysis as aqmediancond
 import alphaquant.tables.misctables as aq_tablewriter_misc
@@ -27,6 +28,18 @@ import logging
 import shutil
 LOGGER = logging.getLogger(__name__)
 
+
+
+def resolve_cluster_thresholds(cluster_thresholds_per_level: Optional[Dict[str, float]],
+                               cluster_threshold_ion_type: Optional[float]) -> Dict[str, float]:
+    """Return the clustering thresholds of all levels below the gene level."""
+    overrides = dict(cluster_thresholds_per_level or {})
+    if cluster_threshold_ion_type is not None:
+        if "ion_type" in overrides:
+            raise ValueError("set the ion_type threshold either via cluster_threshold_ion_type or via "
+                             "cluster_thresholds_per_level['ion_type'], not both")
+        overrides["ion_type"] = cluster_threshold_ion_type
+    return aqclust_ions.resolve_level2pvalthresh(overrides)
 
 
 class ConfigOfRunPipeline:
@@ -45,15 +58,16 @@ def run_pipeline(input_file: str,
                 multicond_median_analysis: bool = False,
                 condpairs_list: Optional[List[Tuple[str, str]]] = None,
                 file_has_alphaquant_format: bool = False,
-                min_valid_values: int = 2,
-                valid_values_filter_mode: str = "either", #options: "either", "both", "per_condition"
+                min_valid_values: Union[int, str] = "auto",
+                valid_values_filter_mode: str = "both", #options: "either", "both", "per_condition"
                 min_valid_values_c1: int = 0,
                 min_valid_values_c2: int = 0,
                 min_num_ions: int = 1,
                 minpep: int = 1,
                 organism: Optional[str] = None,
                 cluster_threshold_pval: float = 0.001,
-                cluster_threshold_ion_type: float = 0.01,
+                cluster_threshold_ion_type: Optional[float] = None,
+                cluster_thresholds_per_level: Optional[Dict[str, float]] = None,
                 cluster_threshold_fcfc: float = 0,
                 fcdiff_cutoff_clustermerge = 0.5,
                 use_ml: bool = True,
@@ -63,7 +77,11 @@ def run_pipeline(input_file: str,
                 median_on_collapse: bool = True,
                 residual_deff_correction: bool = True,
                 residual_deff_gate_tolerance: Optional[float] = 0.05,
-                residual_deff_smalln_total: int = 7,
+                residual_deff_smalln_total: int = 8,
+                residual_missing_values: str = "pairwise",
+                residual_fewpep_correction: Optional[bool] = None,
+                residual_t_reference: bool = True,
+                residual_mixture_correction: bool = False,
                 residual_decorr_corr_mode: str = "cap",
                 residual_decorr_corr_cap: int = 10,
                 max_peptides_per_protein: Optional[int] = None,
@@ -85,7 +103,7 @@ def run_pipeline(input_file: str,
                 volcano_fcthresh: float = 0.5,
                 annotation_columns: Optional[List[str]] = None,
                 protein_subset_for_normalization_file: Optional[str] = None,
-                median_normalization: bool = False,
+                normalization: str = "median",
                 protnorm_peptides: bool = True,
                 peptides_to_exclude_file: Optional[str] = None,
                 reset_progress_folder: bool = False,
@@ -102,6 +120,7 @@ def run_pipeline(input_file: str,
                 minrep_either: Optional[int] = None, #deprecated
                 minrep_c1: Optional[int] = None, #deprecated
                 minrep_c2: Optional[int] = None, #deprecated
+                median_normalization: Optional[bool] = None, #deprecated
                 ) -> None:
     """Run differential analyses following the AlphaQuant pipeline. This function processes proteomics data through multiple steps including
         preprocessing, if applicable PTM site mapping, if applicable median condition creation, normalization, statistical testing, visualizations
@@ -117,10 +136,11 @@ def run_pipeline(input_file: str,
     multicond_median_analysis (bool): Whether to compare all conditions to a median condition. Defaults to False.
     condpairs_list (list): Specific condition pairs to compare. If None, performs all pairwise comparisons.
     file_has_alphaquant_format (bool): Whether the input file is already in AlphaQuant matrix format. Defaults to False.
-    min_valid_values (int): Minimum number of valid values required across conditions. Defaults to 2.
+    min_valid_values (int | str): Minimum number of valid values per condition. "auto" (default): 2/3 of the
+        larger condition, rounded up, capped at each condition's size.
     valid_values_filter_mode (str): Strategy for filtering based on valid values. Options:
-        - "either": Include features that have at least 'min_valid_values' valid values in at least one condition.
-        - "both": Include only features that have at least 'min_valid_values' valid values in all conditions.
+        - "either": Include features that have at least 'min_valid_values' valid values in at least one condition (counting statistics).
+        - "both" (default): Include only features that have at least 'min_valid_values' valid values in all conditions.
         - "per_condition": Include only features that have at least 'min_valid_values_c1' valid values in condition 1 and 'min_valid_values_c2' valid values in condition 2.
     min_valid_values_c1 (int): Minimum number of valid values required specifically in condition 1.
     min_valid_values_c2 (int): Minimum number of valid values required specifically in condition 2.
@@ -128,7 +148,15 @@ def run_pipeline(input_file: str,
     minpep (int): Minimum number of peptides required per protein. Defaults to 1.
     organism (str): Organism name for PTM mapping (e.g., 'human', 'mouse'). Required if perform_ptm_mapping is True.
     cluster_threshold_pval (float): P-value threshold for statistical clustering at the protein/gene level. Defaults to 0.001.
-    cluster_threshold_ion_type (float): P-value threshold for clustering at the fragment/MS1 isotope (ion_type) level. Defaults to 0.01.
+    cluster_threshold_ion_type (float): P-value threshold for clustering at the fragment/MS1 isotope (ion_type) level;
+        shorthand for cluster_thresholds_per_level={"ion_type": value}. Defaults to None (level default 0.01).
+    cluster_thresholds_per_level (dict): P-value thresholds for the clustering below the protein/gene level, {level: threshold}
+        for any subset of the levels; levels not given keep their defaults (alphaquant.cluster.cluster_ions.LEVEL2PVALTHRESH):
+        - "ion_type" (0.01): the ions of one type, e.g. the fragments of a precursor
+        - "mod_seq_charge" (0.01): the ion types (fragments, MS1, precursor) of one charged precursor
+        - "mod_seq" (1e-20): the charge states of one modified peptide
+        - "seq" (0.2): the modification forms of one peptide
+        Children are split if their similarity p-value is below the threshold. Defaults to None.
     cluster_threshold_fcfc (float): Fold change threshold for clustering. Defaults to 0.
     fcdiff_cutoff_clustermerge (float): Fold change difference cutoff for merging peptide clusters. Defaults to 0.5.
     use_ml (bool): Enable machine learning analysis. Defaults to True.
@@ -176,7 +204,15 @@ def run_pipeline(input_file: str,
         falsely reads ~0 while the true between-peptide correlation still leaks into
         the Stouffer sum (a balanced 3v3 design then runs anti-conservative). The raw
         pooled estimate is stable at any replicate count. Set to 0 to disable the
-        fallback and always use survivor correlations. Defaults to 7.
+        fallback and always use survivor correlations. Defaults to 8.
+    residual_missing_values (str): "pairwise" (default) computes sibling correlations on shared samples;
+        "complete_case" uses only children without missing values.
+    residual_fewpep_correction (bool): Protein-level variance inflation for proteins with at most three surviving
+        peptides. Defaults to None, which resolves to True, except in PTM mode (perform_ptm_mapping or ptm_fragment_selection).
+    residual_t_reference (bool): For small designs (n_total <= residual_deff_smalln_total), read the protein p-value
+        from a t distribution with empirical-Bayes degrees of freedom. Defaults to True.
+    residual_mixture_correction (bool): Fit a two-group mixture on the per-protein cross-peptide residual correlation and
+        give a clearly separated, strongly correlated group its own design effect. Defaults to False.
     residual_decorr_corr_mode (str): Budget for how many samples the sibling-correlation
         estimate may use. "cap" (default) keeps at most residual_decorr_corr_cap
         columns from EACH condition, chosen deterministically and evenly spaced so
@@ -219,7 +255,9 @@ def run_pipeline(input_file: str,
     volcano_fcthresh (float): Fold change threshold for volcano plot significance. Defaults to 0.5.
     annotation_columns (list): Additional columns to include in output tables.
     protein_subset_for_normalization_file (str): File specifying proteins to use for normalization.
-    median_normalization (bool): Take the median of the between-condition fold-change distribution as the shift, instead of choosing between its median and its mode. Passing protein_subset_for_normalization_file also implies this. Defaults to False.
+    normalization (str): Shift between conditions: "median" (default) or "mode" of the fold-change distribution
+        (median if mode and median differ by < 0.05 or < 100 features).
+    median_normalization (bool): Deprecated, use normalization.
     protnorm_peptides (bool): Enable protein-level peptide normalization. Defaults to True.
     peptides_to_exclude_file (str): File listing peptides to exclude (e.g., shared between species).
     reset_progress_folder (bool): Clear and recreate the progress folder. Defaults to False.
@@ -235,7 +273,8 @@ def run_pipeline(input_file: str,
         the 4 most central fragment ions (by z-value) when a peptide has more than 4 fragments.
         Applied after MAD / max_n_fragments filtering. Defaults to False.
     split_ion_backgrounds (bool): Build separate empirical background distributions for fragment ions
-        and MS1 isotopes instead of pooling them together. Defaults to True.
+        and MS1 isotopes instead of pooling them together. Defaults to True. Applies to the per-ion
+        differential tests; the FCFC clustering uses backgrounds pooled over all ion types.
     use_variance_predictor (bool): Use a linear regression model to predict
         ion variance from quality metrics (e.g. Cscore, ShapeQualityScore) for
         sorting ions before background partitioning. When False, ions are sorted
@@ -277,6 +316,13 @@ def run_pipeline(input_file: str,
         valid_values_filter_mode = "per_condition"
         LOGGER.warning("you set the parameter 'minrep_c1' and 'minrep_c2', which is deprecated. Please use 'min_valid_values_c1' and 'min_valid_values_c2' instead.")
     #########################################################
+    if median_normalization is not None:
+        normalization = "median" if median_normalization else "mode"
+        LOGGER.warning(f"you set the parameter 'median_normalization', which is deprecated. Please use normalization='{normalization}' instead.")
+    if normalization not in ("median", "mode"):
+        raise ValueError(f"normalization must be 'median' or 'mode', got {normalization!r}")
+
+    cluster_thresholds_per_level = resolve_cluster_thresholds(cluster_thresholds_per_level, cluster_threshold_ion_type)
 
 
 
@@ -345,6 +391,13 @@ def run_pipeline(input_file: str,
     aqvariables.set_residual_deff_correction(residual_deff_correction)
     aqvariables.set_residual_deff_gate_tolerance(residual_deff_gate_tolerance)
     aqvariables.set_residual_deff_smalln_total(residual_deff_smalln_total)
+    aqvariables.set_residual_missing_values(residual_missing_values)
+    if residual_fewpep_correction is None:
+        residual_fewpep_correction = not (perform_ptm_mapping or ptm_fragment_selection)
+        if not residual_fewpep_correction:
+            LOGGER.info("PTM mode: few-peptide correction off by default (residual_fewpep_correction=False)")
+    aqvariables.set_residual_protein_adjustments(residual_fewpep_correction, residual_t_reference,
+                                                 residual_mixture_correction)
     aqvariables.set_residual_decorr_corr_mode(residual_decorr_corr_mode)
     aqvariables.set_residual_decorr_corr_cap(residual_decorr_corr_cap)
     aqvariables.set_max_peptides_per_protein(max_peptides_per_protein)

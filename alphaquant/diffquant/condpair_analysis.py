@@ -68,7 +68,7 @@ def analyze_condpair(*,runconfig, condpair):
 
     df_c1_normed, df_c2_normed = aqnorm.normalize_if_specified(df_c1 = df_c1, df_c2 = df_c2, c1_samples = c1_samples, c2_samples = c2_samples, normalize_within_conds = runconfig.normalize, normalize_between_conds = runconfig.normalize,
     runtime_plots = runconfig.runtime_plots, protein_subset_for_normalization_file=runconfig.protein_subset_for_normalization_file, pep2prot = pep2prot,
-    median_normalization = getattr(runconfig, 'median_normalization', False))#, "./test_data/normed_intensities.tsv")
+    median_normalization = getattr(runconfig, 'normalization', "median") == "median")#, "./test_data/normed_intensities.tsv")
 
     summarization_nodes = getattr(runconfig, 'summarization_nodes', [])
     if summarization_nodes:
@@ -93,10 +93,15 @@ def analyze_condpair(*,runconfig, condpair):
     normed_c1 = aqbg.ConditionBackgrounds(df_c1_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=split_backgrounds_if_possible)
     normed_c2 = aqbg.ConditionBackgrounds(df_c2_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=split_backgrounds_if_possible)
 
+    clust_c1, clust_c2, clust_bgpair2diffDist = get_clustering_backgrounds(
+        normed_c1, normed_c2, df_c1_normed, df_c2_normed, p2z, ion2varscore)
+
     ions_to_check = normed_c1.ion2nonNanvals.keys() & normed_c2.ion2nonNanvals.keys()
     ions_to_check = sorted(ions_to_check)
 
     bgpair2diffDist = {}
+    if clust_bgpair2diffDist is None:
+        clust_bgpair2diffDist = bgpair2diffDist
     deedpair2doublediffdist = {}
     count_ions=0
     all_diffions = []
@@ -132,11 +137,11 @@ def analyze_condpair(*,runconfig, condpair):
 
 
 
-        clustered_prot_node = aqclust.get_scored_clusterselected_ions(prot, ions, normed_c1, normed_c2, bgpair2diffDist, p2z, deedpair2doublediffdist,
+        clustered_prot_node = aqclust.get_scored_clusterselected_ions(prot, ions, clust_c1, clust_c2, clust_bgpair2diffDist, p2z, deedpair2doublediffdist,
                                                                         pval_threshold_basis = runconfig.cluster_threshold_pval, fcfc_threshold = runconfig.cluster_threshold_fcfc,
                                                                         take_median_ion=runconfig.take_median_ion, fcdiff_cutoff_clustermerge= runconfig.fcdiff_cutoff_clustermerge,
                                                                         aggregation_mode=runconfig.aggregation_mode,
-                                                                        cluster_threshold_ion_type=getattr(runconfig, "cluster_threshold_ion_type", 0.01))
+                                                                        level2pvalthresh=getattr(runconfig, "cluster_thresholds_per_level", None))
         protnodes.append(clustered_prot_node)
 
         if count_prots%100==0:
@@ -203,12 +208,21 @@ def analyze_condpair(*,runconfig, condpair):
 
     protnodes_combined = protnodes + protnodes_missingval
     condpair_node = aqclust_utils.get_condpair_node(protnodes_combined, condpair)
-    condpair_node.fraction_missingval = len(prot2missingval_diffions.keys())/(len(prot2diffions.keys())+len(prot2missingval_diffions.keys()))
+    condpair_node.fraction_missingval = len(protnodes_missingval) / len(protnodes_combined)
     res_df, pep_df = write_out_tables(condpair_node, runconfig)
 
     LOGGER.info(f"condition pair {condpair} finished!")
 
     return res_df, pep_df
+
+def get_clustering_backgrounds(normed_c1, normed_c2, df_c1_normed, df_c2_normed, p2z, ion2varscore):
+    """Return the condition backgrounds for the FCFC clustering."""
+    if not (normed_c1.is_split or normed_c2.is_split):
+        return normed_c1, normed_c2, None
+    clust_c1 = aqbg.ConditionBackgrounds(df_c1_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=False)
+    clust_c2 = aqbg.ConditionBackgrounds(df_c2_normed, p2z, ion2varscore=ion2varscore, split_by_ion_type=False)
+    return clust_c1, clust_c2, {}
+
 
 def _compute_pooled_ion_variance(df_c1_normed, df_c2_normed, ion_index):
     """Compute pooled within-condition variance for each ion.
@@ -326,6 +340,11 @@ def get_per_condition_dataframes(samples_c1, samples_c2, unnormed_df, min_valid_
     if min_samples<2:
         raise Exception(f"condpair has not enough samples: c1:{len(samples_c1)} c2: {len(samples_c2)}, skipping")
 
+    if isinstance(min_valid_values, str) and min_valid_values == "auto":
+        min_valid_values = get_auto_min_valid_values(samples_c1, samples_c2)
+        LOGGER.info(f"min_valid_values='auto': requiring {min_valid_values} valid values per condition "
+                    f"(capped at the condition size; c1: {len(samples_c1)}, c2: {len(samples_c2)} samples)")
+
     if valid_values_filter_mode == "either":
         min_valid_values = np.min([get_min_valid_values_for_cond(samples_c1, min_valid_values), get_min_valid_values_for_cond(samples_c2, min_valid_values)])
         passes_min_valid_values_c1 = unnormed_df.loc[:, samples_c1].notna().sum(axis=1) >= min_valid_values
@@ -353,6 +372,12 @@ def get_per_condition_dataframes(samples_c1, samples_c2, unnormed_df, min_valid_
         raise Exception(f"condpair has not enough data for processing c1: {len(df_c1.index)} c2: {len(df_c2.index)}, skipping")
 
     return df_c1, df_c2
+
+def get_auto_min_valid_values(samples_c1, samples_c2):
+    """Return two thirds of the sample count of the larger condition, rounded up (at least 2)."""
+    n_max = max(len(samples_c1), len(samples_c2))
+    return max(2, -(-2 * n_max // 3))
+
 
 def get_min_valid_values_for_cond(c_samples, min_valid_values):
     if min_valid_values is None: #in the case of None, no nans will be allowed
